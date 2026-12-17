@@ -1,203 +1,211 @@
+# http_util.tcl -- URLs, forms, cookies and multipart bodies.  Pure
+# functions: nothing here depends on the request being answered.
+
 namespace eval ::tfast::http {
 
-  proc body_parse { body contentType } {
+  namespace export \
+  urldecode \
+  urlencode \
+  parse_query
 
-    switch -regexp -- $contentType {
-      application/json {
-        return [json2dict $body]
+  # Decode %XX sequences (UTF-8)
+  # @param s the text
+  # @param plus true when + is a space (queries and forms)
+  proc urldecode {s {plus 0}} {
+    if {$plus} {
+      set s [string map {+ { }} $s]
+    }
+    if {[string first % $s] >= 0} {
+      set s [subst -nocommands -novariables \
+               [regsub -all {%([0-9A-Fa-f]{2})} [string map {\\ \\\\} $s] {\\u00\1}]]
+    }
+    encoding convertfrom -profile replace utf-8 $s
+  }
+
+  # Encode all but the unreserved characters
+  proc urlencode {s} {
+    set out ""
+    foreach c [split [encoding convertto utf-8 $s] ""] {
+      if {[string match {[A-Za-z0-9._~-]} $c]} {
+        append out $c
+      } else {
+        append out [format %%%02X [scan $c %c]]
       }
-      application/x-www-form-urlencoded {
-        set d [dict create]
-        foreach pair [split $body "&"]  {
-          set kv [split $pair "="]
-          set k [lindex $kv 0]
-          set v [split [lindex $kv 1] ,]
-          if {[llength $v] == 1} {
-            set v [lindex $v 0]
-          } elseif {[llength $v] == 0} {
-            set v {}
+    }
+    return $out
+  }
+
+  # Parse a query string or a urlencoded form
+  # @return dict, the last value wins
+  proc parse_query {s} {
+    set d [dict create]
+    foreach kv [split $s &] {
+      if {$kv eq ""} continue
+      set i [string first = $kv]
+      if {$i < 0} {
+        dict set d [urldecode $kv 1] ""
+      } else {
+        dict set d [urldecode [string range $kv 0 $i-1] 1] [urldecode [string range $kv $i+1 end] 1]
+      }
+    }
+    return $d
+  }
+
+  # Split a request target (/path?query or http://host/path?query)
+  #
+  # The path is decoded and its "." and ".." segments are resolved. A slash
+  # that came encoded stays as %2F, so it does not look like a separator.
+  # @return {path query}, the query not parsed
+  proc split_target {target} {
+    if {[string index $target 0] ne "/"} {
+      regexp {^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*(.*)$} $target -> target
+      if {[string index $target 0] ne "/"} {
+        set target /$target
+      }
+    }
+
+    set query ""
+    set target [lindex [split $target #] 0]
+    set i [string first ? $target]
+    if {$i >= 0} {
+      set query [string range $target $i+1 end]
+      set target [string range $target 0 $i-1]
+    }
+
+    set out {}
+    set last ""
+    foreach raw [lrange [split $target /] 1 end] {
+      set last [urldecode $raw]
+      switch -- $last {
+        . {}
+        .. { set out [lrange $out 0 end-1] }
+        default { lappend out [string map {/ %2F} $last] }
+      }
+    }
+    if {$last in {. ..} || ![llength $out]} {
+      lappend out ""
+    }
+    list /[join $out /] $query
+  }
+
+  # Parse the Cookie header
+  # @return dict, the first value wins
+  proc parse_cookies {s} {
+    set d [dict create]
+    foreach c [split $s ";"] {
+      set i [string first = $c]
+      if {$i < 0} continue
+      set k [string trim [string range $c 0 $i-1]]
+      set v [string trim [string range $c $i+1 end]]
+      if {[string length $v] > 1 && [string match {"*"} $v]} {
+        set v [string range $v 1 end-1]
+      }
+      if {![dict exists $d $k]} {
+        dict set d $k $v
+      }
+    }
+    return $d
+  }
+
+  # Value of a Set-Cookie header
+  # @param args -maxage S, -path P, -domain D, -secure 0|1, -httponly 0|1,
+  #   -samesite Lax|Strict|None
+  proc format_cookie {name value args} {
+    set o [dict merge {-path / -httponly 1 -samesite Lax -secure 0} $args]
+    if {![regexp {^[!#$%&'*+.^_`|~0-9A-Za-z-]+$} $name]} {
+      return -code error "bad cookie name \"$name\""
+    }
+    if {![regexp {^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*$} $value]} {
+      return -code error "bad cookie value \"$value\" (urlencode it)"
+    }
+    set c "$name=$value"
+    dict for {k v} $o {
+      if {$k in {-path -domain -samesite} && [regexp {[;\x00-\x1f\x7f]} $v]} {
+        return -code error "bad cookie $k \"$v\""
+      }
+      switch -- $k {
+        -path { if {$v ne ""} { append c "; Path=$v" } }
+        -domain { if {$v ne ""} { append c "; Domain=$v" } }
+        -maxage { append c "; Max-Age=[expr {int($v)}]" }
+        -secure { if {$v} { append c "; Secure" } }
+        -httponly { if {$v} { append c "; HttpOnly" } }
+        -samesite { if {$v ne ""} { append c "; SameSite=$v" } }
+        default { return -code error "bad cookie option \"$k\"" }
+      }
+    }
+    return $c
+  }
+
+  # Parse a multipart/form-data body
+  # @param content_type the request's Content-Type, with the boundary
+  # @param data the body, bytes
+  # @return list of dicts {name N filename F type T data BYTES}
+  proc parse_multipart {content_type data} {
+    if {![regexp -nocase {^multipart/form-data\s*;.*boundary=(?:"([^"]+)"|([^;\s]+))} $content_type -> b1 b2]} {
+      return -code error "not multipart/form-data"
+    }
+    set delim "--$b1$b2"
+    set p [string first $delim $data]
+    if {$p < 0} {
+      return -code error "multipart: no boundary"
+    }
+    set parts {}
+    while {1} {
+      incr p [string length $delim]
+      if {[string range $data $p $p+1] eq "--"} break
+      set hs [string first "\r\n" $data $p]
+      set he [string first "\r\n\r\n" $data $hs]
+      if {$hs < 0 || $he < 0} {
+        return -code error "multipart: malformed part"
+      }
+      set part {name "" filename "" type text/plain}
+      foreach line [split [string range $data $hs+2 $he-1] \n] {
+        set i [string first : $line]
+        if {$i < 0} continue
+        set k [string tolower [string trim [string range $line 0 $i-1]]]
+        set v [encoding convertfrom -profile replace utf-8 [string trim [string range $line $i+1 end]]]
+        if {$k eq "content-type"} {
+          dict set part type $v
+        }
+        if {$k eq "content-disposition"} {
+          foreach a {name filename} {
+            set re [format {(?:^|;)\s*%s=(?:"((?:[^"\\]|\\.)*)"|([^;]*))} $a]
+            if {[regexp -nocase $re $v -> q u]} {
+              dict set part $a [string trim [string map {\\\" \"} "$q$u"]]
+            }
           }
-          dict set d $k $v
-        }
-        return $d
-      }
-      default {
-        return $body
-      }
-    }
-  }
-
-  proc send_file {chan path {download false}} {
-    variable log
-    set assetFile $path
-  #puts "assetFile = $assetFile, exists = [file exists $assetFile], chan = $chan"
-
-    if {[file exists $assetFile] == 0 } {
-      response_write $chan 404
-    } else {
-      if {[catch {
-
-          if {$download} {
-            set contentType "application/octet-stream"
-          } else {
-            set ext [file extension $path]
-            set contentType [get_mime $ext application/octet-stream]
-          }
-
-          set fsize [file size $assetFile]
-          set assetFile [open $assetFile r]
-          fconfigure $assetFile -translation binary
-          set assetContent [read $assetFile]
-
-          close $assetFile
-
-          set headers [dict create content-length $fsize]
-
-          chan configure $chan -translation binary
-          response_write $chan \
-        -body $assetContent \
-        -status 200 \
-        -content-type $contentType \
-        -headers $headers
-
-        } err]} {
-        ${log}::error $err
-        response_write $chan -body {server error} -status 500
-      }
-    }
-  }
-
-  proc not_found {chan args} {
-    set data [list -body {not found} -status 404]
-    send $chan {*}[list {*}$data {*}$args]
-  }
-
-  proc server_error {chan args} {
-    set data [list -body {server error} -status 500]
-    send $chan {*}[list {*}$data {*}$args]
-  }
-
-  proc bad_request {chan args} {
-    set data [list -body {bad request} -status 400]
-    send $chan {*}[list {*}$data {*}$args]
-  }
-
-  proc unauthorized {chan args} {
-    set data [list -body {bad request} -status 401]
-    send $chan {*}[list {*}$data {*}$args]
-  }
-
-  proc unauthorized {chan args} {
-    set data [list -body {forbiden} -status 403]
-    send $chan {*}[list {*}$data {*}$args]
-  }
-
-  proc ok {chan args} {
-    send $chan {*}$args
-  }
-
-  proc send_response {chan response} {
-
-    if {[$response present file]} {
-      send_file $chan [$response prop file]
-      return
-    }
-
-    send  $chan \
-      -status [$response prop status] \
-      -body [$response prop body] \
-      -content-type [$response prop content-type] \
-      -headers [$response prop headers]
-  }
-
-  proc send {chan args} {
-
-    set contentType text/plain
-    set headers {}
-    set find_ctype true
-    set body {}
-    set status 200
-
-    foreach {k v} $args {
-      switch -regexp -- $k {
-        -content-type|content-type {
-          set contentType $v
-          set find_ctype false
-        }
-        -headers|headers {
-          set headers $v
-        }
-        -body|body {
-          set body $v
-        }
-        -status|status {
-          set status $v
         }
       }
-    }
-
-    if {$find_ctype} {
-      set idx [lsearch -nocase [dict keys $headers] content-type]
-      if {$idx > 0} {
-        set key [lindex [dict keys $headers] $idx]
-        set contentType [dict get $headers $key]
+      set ds [expr {$he + 4}]
+      set p [string first "\r\n$delim" $data $ds]
+      if {$p < 0} {
+        return -code error "multipart: unterminated part"
       }
+      dict set part data [string range $data $ds $p-1]
+      lappend parts $part
+      incr p 2
     }
-
-    response_write $chan \
-      -body $body \
-      -status $status \
-      -content-type $contentType \
-      -headers $headers
+    return $parts
   }
 
-  proc response_write {chan args} {
-
-    set body {}
-    set status {}
-    set contentType text/plain
-    set headers {}
-
-    foreach {k v} $args {
-      switch -regexp -- $k {
-        -body|body {
-          set body $v
-        }
-        -status|status {
-          set status $v
-        }
-        -content-type|content-type {
-          set contentType $v
-        }
-        -headers|headers {
-          set headers $v
-        }
-      }
-    }
-
-    set codes [get_codes]
-
-    if {[dict exists $codes $status]} {
-      set status_text "$status [dict get $codes $status]"
-    } else {
-      set status_text {500 server error}
-    }
-
-    if {[lsearch -nocase [dict keys $headers] "content-type"] == -1} {
-      dict set headers "Content-Type" $contentType
-    }
-
-  #puts "::> send $status_text"
-  #puts "::> send $headers"
-  #puts "::> send $body"
-
-    puts $chan "HTTP/1.0 $status_text"
-
+  # Value of a header in a list of names and values, whatever the case
+  proc header_get {headers name} {
     foreach {k v} $headers {
-      puts $chan "$k: $v"
+      if {[string equal -nocase $k $name]} {
+        return $v
+      }
     }
+    return {}
+  }
 
-    puts $chan ""
-    puts $chan $body
+  # The headers with one set (replaced, whatever the case of its name)
+  proc header_set {headers name value} {
+    set out {}
+    foreach {k v} $headers {
+      if {![string equal -nocase $k $name]} {
+        lappend out $k $v
+      }
+    }
+    lappend out $name $value
   }
 }

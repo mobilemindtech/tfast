@@ -3,22 +3,13 @@
 package require tcltest
 package require tools
 
-source ./tfast.tcl
+source [file join [file dirname [file normalize [info script]]] .. tfast.tcl]
+logger::setlevel critical
 
 namespace import ::tcltest::*
 namespace import ::tools::assert::*
 namespace import ::tfast::*
 namespace import ::tfast::http::*
-
-proc print-all {} {
-  tfast print -routes
-  tfast print -interceptors
-  tfast print -middlewares
-}
-
-proc log {args} {
-  puts "::> $args"
-}
 
 proc setup {} {
   tfast cleanup
@@ -33,8 +24,6 @@ tcltest::test test-simple-request {} -setup {setup} -body {
         render status 500
       }
   }}
-
-  print-all
 
   set request [Request new \
              path / \
@@ -75,8 +64,6 @@ tcltest::test test-request-with-middleware {} -setup {setup} -body {
 
   tfast get / $enter $handler $leave $leave2
 
-  print-all
-
   set request [Request new \
              path / \
              method GET \
@@ -90,4 +77,240 @@ tcltest::test test-request-with-middleware {} -setup {setup} -body {
   return true
 } -result true
 
-tcltest::cleanupTests
+
+# Answer a request as the server asks for it, {status headers body kind}
+proc answer {method path args} {
+  ::tfast::http::handle_request [dict merge [dict create method $method path $path headers {}] $args]
+}
+
+proc status-body {answer} {
+  list [lindex $answer 0] [lindex $answer 2]
+}
+
+test test-params-of-the-matched-route {params survive a route registered later} -setup {setup} -body {
+  tfast get /user/:id {req {render -text "[$req params id] [$req param id] [$req params nope none]"}}
+  tfast get /other {req {render}}
+  lindex [answer GET /user/42] 2
+} -result {42 42 none}
+
+test test-ns-star {ns * reaches every route} -setup {setup} -body {
+  tfast ns * -enter {req {$req body "[$req body]!"; return $req}}
+  tfast get /a {req {render -text [$req body]}}
+  tfast get /b/c {req {render -text [$req body]}}
+  list [lindex [answer GET /a body hi] 2] [lindex [answer GET /b/c body ho] 2]
+} -result {hi! ho!}
+
+test test-dsl-runs {enter, leave, recover and status of the ns dsl are called} -setup {setup} -body {
+  tfast ns /api {
+    enter / {req {$req body "[$req body] enter"; return $req}}
+    leave / {req resp {$resp body "[$resp body] leave"; return $resp}}
+    recover / {req resp {render -text "recover [$resp prop error]"}}
+    418 / {req resp {render -status 418 -text "status [$resp body]"}}
+    get / {req {render -text [$req body]}}
+    get /fail {req {error boom}}
+    get /tea {req {render -status 418 -text tea}}
+  }
+  list [status-body [answer GET /api body x]] [status-body [answer GET /api/fail]] [status-body [answer GET /api/tea]]
+} -result {{200 {x enter leave}} {200 {recover boom}} {418 {status tea leave}}}
+
+test test-recover-command {tfast recover} -setup {setup} -body {
+  tfast recover /a {req resp {render -status 503 -text [$resp prop error]}}
+  tfast get /a {req {error boom}}
+  tfast get /b {req {error boom}}
+  list [status-body [answer GET /a]] [status-body [answer GET /b]]
+} -result {{503 boom} {500 {Internal Server Error}}}
+
+test test-recover-fails {an error in a recover does not reach the client} -setup {setup} -body {
+  tfast recover * {req resp {error "secret 2"}}
+  tfast get /a {req {error "secret 1"}}
+  status-body [answer GET /a]
+} -result {500 {Internal Server Error}}
+
+test test-interceptor-order {a status interceptor sees 404 and 500 too} -setup {setup} -body {
+  tfast 404 * {req resp {render -status 404 -text none}}
+  tfast 500 /x {req resp {render -status 500 -text broken}}
+  tfast get /x {req {error boom}}
+  list [status-body [answer GET /nope]] [status-body [answer GET /x]]
+} -result {{404 none} {500 broken}}
+
+test test-proc-handlers {procs as handlers, by short and full name} -setup {
+  setup
+  proc t-enter {req} {return $req}
+  proc t-action {req} {render -text proc}
+  proc t-leave {req resp} {$resp body "[$resp body] leave"; return $resp}
+} -body {
+  tfast get /p t-enter ::t-action t-leave
+  tfast ns /p -leave t-leave
+  lindex [answer GET /p] 2
+} -cleanup {
+  foreach p {t-enter t-action t-leave} {rename $p {}}
+} -result {proc leave leave}
+
+test test-middleware-stops {an enter middleware that answers stops the request} -setup {setup} -body {
+  tfast ns /admin -enter {req {render -status 401}}
+  tfast get /:page {req {render -text open}}
+  list [lindex [answer GET /admin] 0] [lindex [answer GET /administrator] 0]
+} -result {401 200}
+
+test test-ns-method {-method restricts the middlewares of a namespace} -setup {setup} -body {
+  tfast ns * -method post,put -enter {req {render -status 403}}
+  tfast * /a {req {render}}
+  lmap m {GET POST PUT DELETE} {lindex [answer $m /a] 0}
+} -result {200 403 403 200}
+
+test test-wrong-middleware-result {} -setup {setup} -body {
+  tfast get /a {req {return nothing}} {req {render}}
+  lindex [answer GET /a] 0
+} -result 500
+
+test test-query-headers-cookies {what a request gives} -setup {setup} -body {
+  tfast post /q {req {
+    render -text [list [$req query a] [$req param b] [$req form] [$req header X-One] [$req cookies c] [$req remote] [$req is post]]
+  }}
+  lindex [answer POST /q query {a 1 b 2} body b=%C3%A9&d=x+y \
+    headers {content-type application/x-www-form-urlencoded x-one 1 cookie "c=3; d=4"} remote 10.0.0.1] 2
+} -result [list 1 \u00e9 "b \u00e9 d {x y}" 1 3 10.0.0.1 1]
+
+test test-response-kinds {render options and their content types} -setup {setup} -body {
+  tfast get /:kind {req {
+    switch [$req params kind] {
+      text {render -text a}
+      html {render -html a}
+      json {render -json a}
+      binary {render -binary a}
+      own {render -text a -content-type text/csv}
+      header {render -text a -headers {content-type text/x}}
+    }
+  }}
+  lmap k {text html json binary own header} {
+    lassign [answer GET /$k] - headers - kind
+    list [::tfast::http::header_get $headers Content-Type] $kind
+  }
+} -result {{{text/plain; charset=utf-8} text} {{text/html; charset=utf-8} text} {application/json text} {application/octet-stream binary} {{text/csv; charset=utf-8} text} {text/x text}}
+
+test test-response-lists {a list instead of a response} -setup {setup} -body {
+  tfast get /1 {req {list text hello -status 201 -headers {X-A 1}}}
+  tfast get /2 {req {list 202 body text/html}}
+  tfast get /3 {req {list json {{}}}}
+  tfast get /4 {req {return what}}
+  lmap p {/1 /2 /3 /4} {
+    lassign [answer GET $p] status headers body
+    list $status $body [::tfast::http::header_get $headers x-a]
+  }
+} -result {{201 hello 1} {202 body {}} {200 {{}} {}} {500 {Internal Server Error} {}}}
+
+test test-response-cookies {several cookies, header names in any case} -body {
+  set r [Response new]
+  $r header content-type a
+  $r header Content-Type b
+  $r cookie a 1
+  $r cookie b 2 -maxage 10 -secure 1 -path /x
+  set h [$r headers]
+  $r destroy
+  return $h
+} -result {Content-Type b Set-Cookie {a=1; Path=/; HttpOnly; SameSite=Lax} Set-Cookie {b=2; Path=/x; HttpOnly; SameSite=Lax; Secure; Max-Age=10}}
+
+test test-unmatched {404, 405 with Allow, OPTIONS, HEAD by GET} -setup {setup} -body {
+  tfast get /a {req {render -text a}}
+  tfast post /a {req {render}}
+  lmap {m p} {GET /b DELETE /a OPTIONS /a HEAD /a HEAD /b} {
+    lassign [answer $m $p] status headers
+    list $status [::tfast::http::header_get $headers Allow]
+  }
+} -result {{404 {}} {405 {GET, HEAD, OPTIONS, POST}} {204 {GET, HEAD, OPTIONS, POST}} {200 {}} {404 {}}}
+
+test test-cors {preflight and the answers} -setup {setup} -body {
+  set cors {origin https://a.example methods GET,POST headers X-A max-age 3600}
+  tfast ns * -method options -enter [::tfast::http::middleware::cors {*}$cors]
+  tfast ns * -leave [::tfast::http::middleware::cors_leave {*}$cors]
+  tfast get /a {req {render -text a}}
+  lmap m {OPTIONS GET} {
+    set h [lindex [answer $m /a] 1]
+    lmap n {Origin Methods Headers} {::tfast::http::header_get $h Access-Control-Allow-$n}
+  }
+} -result {{https://a.example GET,POST X-A} {https://a.example {} {}}}
+
+test test-cors-max-age {max-age is not the methods} -body {
+  set r [apply [::tfast::http::middleware::cors origin * methods GET max-age 3600] {}]
+  set v [$r header Access-Control-Max-Age]
+  $r destroy
+  return $v
+} -result 3600
+
+test test-filter-procs {enter, leave and recover filters} -setup {
+  setup
+  proc f-enter {req} {$req body "[$req body] f"; return $req}
+  proc f-leave {req resp} {$resp body "[$resp body] l"; return $resp}
+  proc f-recover {req err} {render -text "r $err"}
+} -body {
+  tfast register filter proc f-enter
+  tfast register filter proc {leave f-leave recover f-recover}
+  tfast get /a {req {render -text [$req body]}}
+  tfast get /b {req {error boom}}
+  list [lindex [answer GET /a body x] 2] [lindex [answer GET /b] 2]
+} -cleanup {
+  set ::tfast::http::FiltersProcs {}
+} -result {{x f l} {r boom l}}
+
+test test-filter-objects {} -setup {
+  setup
+  oo::class create TFilter {
+    method enter {req} {$req body "[$req body] f"; return $req}
+    method leave {req resp} {$resp body "[$resp body] l"; return $resp}
+    method recover {req err} {render -text "r $err"}
+  }
+} -body {
+  tfast register filter instance [TFilter new]
+  tfast get /a {req {render -text [$req body]}}
+  tfast get /b {req {error boom}}
+  list [lindex [answer GET /a body x] 2] [lindex [answer GET /b] 2]
+} -cleanup {
+  set ::tfast::http::FiltersObjs {}
+  TFilter destroy
+} -result {{x f l} {r boom l}}
+
+test test-public {the public directories, and what is not below them} -setup {
+  setup
+  set tmp [file tempdir]
+  file mkdir $tmp/pub $tmp/pub2
+  foreach {f d} {pub/a.txt a pub/b.secret b pub2/c.txt c out.txt out} {
+    set ch [open $tmp/$f w]; puts -nonewline $ch $d; close $ch
+  }
+  file link -symbolic $tmp/pub/link.txt $tmp/out.txt
+} -body {
+  tfast register public dir $tmp/pub public dir $tmp/pub2 public extension .txt
+  lmap p {/a.txt /c.txt /b.secret /../out.txt /..%2Fout.txt /link.txt //etc/passwd {}} {
+    lindex [answer GET /public/$p] 0
+  }
+} -cleanup {
+  set ::tfast::http::PublicPaths {}
+  set ::tfast::http::PublicExtsEnableds {}
+  file delete -force $tmp
+} -result {200 200 404 404 404 404 404 404}
+
+test test-websocket-route {the events reach the handler, open with the request} -setup {
+  setup
+  set ::events {}
+} -body {
+  tfast websocket /ws/:room {event sock data {lappend ::events $event [dict getdef $data params {}]}}
+  lassign [answer GET /ws/x] status - cmd kind
+  {*}$cmd open s1 ""
+  {*}$cmd text s1 {a b}
+  list $status $kind $::events
+} -result {101 websocket {open {room x} text {}}}
+
+test test-no-leaks {the objects of a request are destroyed, the routes stay} -setup {setup} -body {
+  tfast ns * -leave {req resp {render -text again}} -recover {req resp {render}}
+  tfast get /a {req {render -text a}}
+  tfast get /b {req {error boom}}
+  set count {{} {
+    llength [concat [info class instances ::tfast::http::Request] [info class instances ::tfast::http::Response] \
+      [info class instances ::tfast::router::Route]]
+  }}
+  answer GET /a
+  set before [apply $count]
+  foreach p {/a /b /c} {answer GET $p; answer OPTIONS $p}
+  expr {[apply $count] - $before}
+} -result 0
+
+cleanupTests

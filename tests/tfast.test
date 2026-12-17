@@ -5,21 +5,12 @@ package require uuid
 package require coroutine
 package require tools
 
-source ./tfast.tcl
+source [file join [file dirname [file normalize [info script]]] .. tfast.tcl]
+logger::setlevel critical
 
 namespace import ::tcltest::*
 namespace import ::tfast::*
 namespace import ::tools::assert::*
-
-proc log {args} {
-  puts "::> $args"
-}
-
-proc print-all {} {
-  tfast print -routes
-  tfast print -interceptors
-  tfast print -middlewares
-}
 
 proc setup {} {
   tfast cleanup
@@ -82,15 +73,15 @@ test test-ns-interceptors {} -setup {setup} -body {
 
   set result [tfast route match GET /api/v1]
   assert-non-empty $result
-  assert-eq 1 [$result proplist len enter]
-  assert-eq 1 [$result proplist len leave]
-  assert-eq 1 [$result proplist len recovers]
-  assert-eq 3 [$result propdict size interceptors]
+  assert-eq 1 [$result proplist enter length]
+  assert-eq 1 [$result proplist leave length]
+  assert-eq 1 [$result proplist recovers length]
+  assert-eq 3 [$result propdict interceptors size]
 
-  assert-eq 1 [llength [$result propdict get interceptors 404]]
-  assert-eq 1 [llength [$result propdict get interceptors 400]]
-  assert-eq 1 [llength [$result propdict get interceptors 500]]
-  assert-eq 0 [llength [$result propdict get interceptors 401]]
+  assert-eq 1 [llength [$result propdict interceptors get 404]]
+  assert-eq 1 [llength [$result propdict interceptors get 400]]
+  assert-eq 1 [llength [$result propdict interceptors get 500]]
+  assert-eq 0 [llength [$result propdict interceptors get 401 {}]]
 
   return true
 } -result true
@@ -158,5 +149,107 @@ test test-dsl {} -setup {setup} -body {
   return true
 
 } -result true
+
+
+test test-route-params {names with digits, patterns, the rest of the path, encoded slashes} -setup {setup} -body {
+  tfast get /v/:id2 {req {}}
+  tfast get {/n/:n([0-9]+)} {req {}}
+  tfast get /f/:dir/* {req {}}
+  lmap path {/v/a%2Fb /n/12 /n/x /f/d/e/g /f/d} {
+    set route [tfast route match GET $path]
+    expr {$route eq "" ? "none" : [$route prop params]}
+  }
+} -result {{id2 a/b} {n 12} none {dir d * e/g} {dir d * {}}}
+
+test test-route-literal {a dot of a route is a dot} -setup {setup} -body {
+  tfast get /a.json {req {}}
+  list [expr {[tfast route match GET /a.json] ne ""}] [tfast route match GET /axjson]
+} -result {1 {}}
+
+test test-route-exact {the same path wins over a pattern registered before} -setup {setup} -body {
+  tfast get /user/:id {req {}}
+  tfast get /user/me {req {}}
+  list [[tfast route match GET /user/me] prop path] [[tfast route match GET /user/1] prop path]
+} -result {/user/me /user/:id}
+
+test test-route-any {* answers every method, several at once} -setup {setup} -body {
+  tfast * /any {req {}}
+  tfast get,post /two {req {}}
+  tfast get|put /pipe {req {}}
+  lmap {m p} {GET /any DELETE /any GET /two POST /two PUT /two PUT /pipe} {
+    expr {[tfast route match $m $p] ne ""}
+  }
+} -result {1 1 1 1 0 1}
+
+test test-star-route {* as the path} -setup {setup} -body {
+  tfast options * {req {}}
+  lmap p {/ /a /a/b} {expr {[tfast route match OPTIONS $p] ne ""}}
+} -result {1 1 1}
+
+test test-config-routes {subroutes inherit middlewares, the parent answers its own path only} -setup {setup} -body {
+  tfast register routes {{
+    path /p methods get handler {req {}} handler_type lambda enter {{lambda {req {}}}}
+    routes {{path /c methods get handler {req {}} handler_type lambda enter {{lambda {req {}}}}}}
+  }}
+  list [[tfast route match GET /p] proplist enter length] [[tfast route match GET /p/c] proplist enter length] \
+    [tfast route match GET /other]
+} -result {1 2 {}}
+
+test test-ns-match {a namespace holds whole segments} -body {
+  lmap {ns path} {
+    * /a  / /a  /api /api  /api /api/x  /api /apix  /api/ /api  /api/* /api/x
+    /u/:id /u/1/x  /u/:id /u  /API /api
+  } {::tfast::router::ns_match $ns $path}
+} -match glob -result {true true true true false true true true false true}
+
+test test-code-info {the forms of a handler} -setup {
+  proc c1 {req} {}
+  proc c3 {a b c} {}
+} -body {
+  lmap c {{req {}} {{req} {}} {req resp {}} {{req resp} {}} {a b c {}} c1 ::c3} {
+    dict get [::tfast::get_code_info $c] nargs
+  }
+} -cleanup {rename c1 {}; rename c3 {}} -result {1 1 2 2 3 1 3}
+
+test test-bad-handlers {refused when registered, not on the first request} -setup {setup} -body {
+  lmap script {
+    {tfast get /a nosuchproc}
+    {tfast ns /a -enter {req resp {}}}
+    {tfast ns /a {leave / {req {}}}}
+    {tfast 404 /a {req {}}}
+    {tfast recover /a {req {}}}
+    {tfast websocket /a {req {}}}
+    {tfast get /a {req resp {}}}
+  } {catch $script}
+} -result {1 1 1 1 1 1 1}
+
+test test-serve-options {} -body {
+  lmap o {{-backend pure} {-nope 1} {-port x} {-workers 0} {-port} {port 1}} {
+    catch {tfast serve {*}$o} e
+    set e [lindex [split $e :] 0]
+  }
+} -result {serve {unknown serve option "-nope"} {serve option -port} {serve option -workers} serve serve}
+
+test test-split-target {decoding, dot segments, absolute form} -body {
+  lmap t {/a%20b?x=1 /a/../b /a/./b/.. /%2e%2e/x /a%2Fb http://h/x?y=1#z http://h / /a/ /?a?b} {
+    ::tfast::http::split_target $t
+  }
+} -result {{{/a b} x=1} {/b {}} {/a/ {}} {/x {}} {/a%2Fb {}} {/x y=1} {/ {}} {/ {}} {/a/ {}} {/ a?b}}
+
+test test-urls {} -body {
+  list [urldecode a%20b+c%C3%A9] [urldecode a+b 1] [urldecode {%5Bx%5D $a \u0041 %zz}] [urlencode "a b/\u00e9~"] \
+    [parse_query {a=1&b=&c&&a=2&d=x%3Dy+z}]
+} -result [list "a b+c\u00e9" {a b} {[x] $a \u0041 %zz} a%20b%2F%C3%A9~ {a 2 b {} c {} d {x=y z}}]
+
+test test-cookies {values that would break the header are refused} -body {
+  list [catch {::tfast::http::format_cookie a "x;y"}] [catch {::tfast::http::format_cookie "a b" x}] \
+    [catch {::tfast::http::format_cookie a x -path "/;x"}] [catch {::tfast::http::format_cookie a x -nope 1}]
+} -result {1 1 1 1}
+
+test test-multipart-errors {} -body {
+  lmap {type data} {text/plain x {multipart/form-data; boundary=A} x {multipart/form-data; boundary=A} "--A\r\nx"} {
+    catch {::tfast::http::parse_multipart $type $data}
+  }
+} -result {1 1 1}
 
 cleanupTests

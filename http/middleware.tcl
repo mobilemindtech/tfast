@@ -1,33 +1,45 @@
 namespace eval ::tfast::http::middleware {
-	# cors {origin * methods * headers * max-age 3600}
+
+  namespace export cors cors_leave
+
+  # Enter middleware that answers CORS preflight requests. Use it with
+  # -method options, as it always answers
+  #
+  # cors origin * methods * headers * max-age 3600
   proc cors {args} {
-    set code {{req} {
-        set origin [$req header Origin]
-        set resp [Response new -status 200]
-        set items [list __args__]
-        set origin [lists findnext $items origin]
-        set methods [lists findnext $items methods]
-        set headers [lists findnext $items headers]
-        set maxAge [lists findnext $items max-age]
+    list req "::tfast::http::middleware::preflight [list $args]"
+  }
 
-        if {$origin != ""} {
-          $resp header Access-Control-Allow-Origin $origin
-        }
-        if {$methods != ""} {
-          $resp header Access-Control-Allow-Methods $methods
-        }
-        if {$headers != ""} {
-          $resp header Access-Control-Allow-Headers $headers
-        }
-        if {$methods != ""} {
-          $resp header Access-Control-Max-Age $methods
-        }
+  # Leave middleware that adds the CORS headers to the answers
+  #
+  # cors_leave origin *
+  proc cors_leave {args} {
+    list {req resp} "::tfast::http::middleware::allow_origin [list $args] \$resp"
+  }
 
-        $resp header Content-Type text/plain
+  proc preflight {options} {
+    set resp [::tfast::http::Response new -status 200]
+    allow_origin $options $resp
+    foreach {option header} {
+      methods Access-Control-Allow-Methods
+      headers Access-Control-Allow-Headers
+      max-age Access-Control-Max-Age
+    } {
+      if {[dict exists $options $option]} {
+        $resp header $header [dict get $options $option]
+      }
+    }
+    return $resp
+  }
 
-        return $resp
-    }}
-    regsub "__args__" $code "$args" new_code
-    return $new_code
+  proc allow_origin {options resp} {
+    if {[dict exists $options origin]} {
+      set origin [dict get $options origin]
+      $resp header Access-Control-Allow-Origin $origin
+      if {$origin ne "*"} {
+        $resp header Vary Origin
+      }
+    }
+    return $resp
   }
 }

@@ -1,21 +1,24 @@
 package provide tfast 1.0
 
+package require Tcl 9
 package require logger
 package require tools
 package require logger::utils
 
-set dir [file dirname [file normalize [info script]]]
+namespace eval ::tfast {
+  variable dir [file dirname [file normalize [info script]]]
+}
 
-source [file join $dir http mimes.tcl]
-source [file join $dir http codes.tcl]
-source [file join $dir http request.tcl]
-source [file join $dir http response.tcl]
-source [file join $dir router route.tcl]
-source [file join $dir router router.tcl]
-source [file join $dir http http_parser.tcl]
-source [file join $dir http http_handler.tcl]
-source [file join $dir http http_util.tcl]
-source [file join $dir http middleware.tcl]
+source [file join $::tfast::dir http mimes.tcl]
+source [file join $::tfast::dir http codes.tcl]
+source [file join $::tfast::dir http http_util.tcl]
+source [file join $::tfast::dir http request.tcl]
+source [file join $::tfast::dir http response.tcl]
+source [file join $::tfast::dir router route.tcl]
+source [file join $::tfast::dir router router.tcl]
+source [file join $::tfast::dir http http_handler.tcl]
+source [file join $::tfast::dir http middleware.tcl]
+source [file join $::tfast::dir http server.tcl]
 
 # http://www.tcl.tk/man/tcl/TclCmd/prefix.htm
 
@@ -30,7 +33,9 @@ namespace eval ::tfast {
 
   namespace export \
   tfast \
-  render
+  render \
+  ws_send \
+  ws_close
 
   variable log
 
@@ -99,68 +104,46 @@ namespace eval ::tfast {
     get_option_list_with_x_args $values $key
   }
 
+  # Describe a handler
+  #
+  # @param code name of a proc, or a lambda: {req {}}, {{req} {}},
+  #   {req resp {}}, {{req resp} {}}
+  # @return {code_type {proc|lambda} handler {} nargs n}
   proc get_code_info {code} {
 
-    set nargs -1
-
-    if {[info procs $code] != ""} {
-      set code_type proc
-      set nargs [llength [info args $code]]
-    } else {
-      set code_type lambda
-
-      if {[regexp {\s*(\w+)\s+(\w+)\s+({.*})} $code -> x y z]} {
-        # find by {x y {}} and fix lambda sintax
-        set code "{$x $y} $z"
-        set nargs 2
-      } elseif {[regexp {\s*{\s*\w+\s+\w+\s*}\s+{.*?}\s*} $code]} {
-        # find by {{x y} {}}
-        set nargs 2
-      } elseif {[regexp {\s*\w+\s+{.*?}\s*} $code] || [regexp {\s*{\s*\w+\s*}\s*{.*?}\s*} $code]} {
-        # find by {it {}} or {{it} {}}
-        set nargs 1; #[expr {[llength $code] - 1}]
+    if {[llength $code] == 1} {
+      set name [uplevel #0 [list namespace which -command [lindex $code 0]]]
+      if {$name eq "" || [info procs [namespace origin $name]] eq ""} {
+        return -code error "invalid handler, proc not found: $code"
       }
+      return [dict create \
+                code_type proc \
+                handler $name \
+                nargs [llength [info args [namespace origin $name]]]]
     }
 
-    if {$nargs == 2} {
-      dict create code_type $code_type handler $code nargs $nargs
-    } elseif {$nargs == 1} {
-      dict create code_type $code_type handler $code nargs $nargs
+    if {[llength $code] == 2} {
+      lassign $code params body
     } else {
+      set params [lrange $code 0 end-1]
+      set body [lindex $code end]
+    }
+
+    set nargs [llength $params]
+    if {$nargs < 1 || $nargs > 3} {
       return -code error "invalid handler args $nargs: $code"
     }
+    dict create code_type lambda handler [list $params $body] nargs $nargs
   }
 
-  proc any {path args} {
-    add_route any $path {*}$args
-  }
-
-  proc get {path args} {
-    add_route get $path {*}$args
-  }
-
-  proc head {path args} {
-    add_route head $path {*}$args
-  }
-
-  proc options {path args} {
-    add_route options $path {*}$args
-  }
-
-  proc post {path args} {
-    add_route post $path {*}$args
-  }
-
-  proc put {path args} {
-    add_route put $path {*}$args
-  }
-
-  proc delete {path args} {
-    add_route delete $path {*}$args
-  }
-
-  proc patch {path args} {
-    add_route patch $path {*}$args
+  # Describe a handler that must receive n args
+  # @return {code_type code}
+  proc get_handler {code n what} {
+    set info [get_code_info $code]
+    if {[dict get $info nargs] != $n} {
+      return -code error "invalid $what, expected $n args: $code"
+    }
+    dicts list $info code_type handler
   }
 
   proc cmd_route {method args} {
@@ -176,8 +159,8 @@ namespace eval ::tfast {
     puts {    tfast get /path {req { render -text "hello"}}}
     puts {    tfast head * {req { render }}}
     puts {    tfast options * {req { render }}}
-    puts {    tfast post /path {req { render -text [req body]}}}
-    puts {    tfast put /path {req { render -text [req body]}}}
+    puts {    tfast post /path {req { render -text [$req body]}}}
+    puts {    tfast put /path {req { render -text [$req body]}}}
     puts {    tfast delete /path {req { render }}}
     puts {    tfast patch /path {req { render -text "hello"}}}
     puts {    tfast * /path {req { render -text "hello"}}}
@@ -189,12 +172,12 @@ namespace eval ::tfast {
     puts "    Leave middleware receives the request and the response and can return a response"
     puts ""
     puts {    tfast ns /path -leave {req resp {}}}
-    puts "    We too define routes with middlewares"
+    puts "    We too define routes with middlewares: the last handler with one arg is the action"
     puts {    tfast get / \
-          {req {}} \ # first middleware
-      {req {}} \ # second middleware
-      {req {}} \ # route action
-      {req resp {}} # last middleware
+      {req {}} \
+      {req {}} \
+      {req {}} \
+      {req resp {}}
     }
     puts ""
     puts "  * Interceptor:"
@@ -203,7 +186,12 @@ namespace eval ::tfast {
     puts "    It receive the request and the response and can return a response"
     puts ""
     puts {    tfast ns /path -recover {req resp {}} # catch all on /path}
-    puts {    tfast ns 500 * {req resp {}} # cacth all status 500}
+    puts {    tfast 500 * {req resp {}} # catch all status 500}
+    puts ""
+    puts "  * Websocket:"
+    puts ""
+    puts {    tfast websocket /ws {event sock data { if {$event == "text"} { ws_send $sock $data } }}}
+    puts ""
     puts "cleanup: cleanup routes"
     puts {    tfast cleanup}
     puts "route <method> <path>: Search by route and return a Route object or empty string"
@@ -219,8 +207,8 @@ namespace eval ::tfast {
     -recover {req resp {}}
 
       tfast ns /user {
-        enter {req {}}
-        401 {req {}}
+        enter / {req {}}
+        401 / {req resp {}}
         get / {req {}}
         get /:id {req {}}
         post / {req {}}
@@ -231,7 +219,8 @@ namespace eval ::tfast {
         }
       }
     }
-    puts "serve -host? -port? -workers? -backend <backend-name>: init server"
+    puts "serve ?-host localhost? ?-port 3000? ?-workers 1? ?-app FILE? ?-log FILE|-? ?-maxconn n? ?-maxperip n? ?-maxbody bytes? ?-grace ms? ?-console 0|1?: start the server"
+    puts "stop: stop the server"
     puts ""
   }
 
@@ -246,12 +235,16 @@ namespace eval ::tfast {
         }
         cmd_route $cmd {*}$args
       }
+      websocket {
+        lassign $args path handler
+        add_websocket $path $handler
+      }
       enter - leave {
         lassign $args path handler
         add_middleware $path $cmd any $handler
       }
       recover {
-        lassign $args path handle
+        lassign $args path handler
         add_recover_interceptor $path $handler
       }
       cleanup {
@@ -371,7 +364,7 @@ namespace eval ::tfast {
             recover {
               add_recover_interceptor $rpath $handler
             }
-            get - head - options - post - put - delete - patch - any - * {
+            get - head - options - post - put - delete - patch - any - * - websocket {
               tfast $type $rpath $handler
             }
             ns {
@@ -384,11 +377,10 @@ namespace eval ::tfast {
         }
       }
       serve {
-        set host [dicts get $args -host localhost]
-        set port [dicts get $args -port 3000]
-        set workers [dicts get $args -workers 1]
-        set backend [dicts get $args -backend pure]
-        serve $host $port $workers $backend
+        serve {*}$args
+      }
+      stop {
+        ::tfast::http::server::stop
       }
       help {
         show_help
@@ -445,70 +437,45 @@ namespace eval ::tfast {
     set status_list [get_option_list_with_x_args $args -status 2]
     set methods [get_methods [get_option $args -method]]
 
-    foreach it $enter_list {
-      set code_info [get_code_info $it]
-      set code_type [dict get $code_info code_type]
-      set handler [dict get $code_info handler]
-      if {[dict get $code_info nargs] != 1} {
-        return -code error "invalid anter middleware: $handler"
+    foreach mtd $methods {
+      foreach it $enter_list {
+        add_middleware $path enter $mtd $it
       }
-      foreach mtd $methods {
-        add_middleware $path enter $mtd [list $code_type $handler]
-      }
-    }
-
-    foreach it $leave_list {
-      set code_info [get_code_info $it]
-      set code_type [dict get $code_info code_type]
-      set handler [dict get $code_info handler]
-      if {[dict get $code_info nargs] != 2} {
-        return -code error "invalid leave middleware: $handler"
-      }
-      foreach mtd $methods {
-        add_middleware $path leave $mtd [list $code_type $handler]
+      foreach it $leave_list {
+        add_middleware $path leave $mtd $it
       }
     }
 
     foreach it $recover_list {
-      set code_info [get_code_info $it]
-      set code_type [dict get $code_info code_type]
-      set handler [dict get $code_info handler]
-      if {[dict get $code_info nargs] != 2} {
-        return -code error "invalid recover: $handler"
-      }
-      add_recover_interceptor $path [list $code_type $handler]
+      add_recover_interceptor $path $it
     }
+
     foreach it $status_list {
       lassign $it status code
-      set code_info [get_code_info $code]
-      set code_type [dict get $code_info code_type]
-      set handler [dict get $code_info handler]
-      if {[dict get $code_info nargs] != 2} {
-        return -code error "invalid interceptor: $handler"
-      }
-      add_status_code_interceptor $path $status [list $code_type $handler]
+      add_status_code_interceptor $path $status $code
     }
   }
 
   # @param path
   # @param type enter,leave
   # @method verb
-  # @code {req resp next {}}
+  # @code {req {}} to enter, {req resp {}} to leave
   proc add_middleware {path type method code} {
-    register_ns_middleware $path $type [list $method $code]
+    set n [expr {$type eq "enter" ? 1 : 2}]
+    register_ns_middleware $path $type [list $method [get_handler $code $n "$type middleware"]]
   }
 
   # @param path
   # @param code {req resp {}}
   proc add_recover_interceptor {path code} {
-    register_ns_recover_interceptor $path $code
+    register_ns_recover_interceptor $path [get_handler $code 2 "recover interceptor"]
   }
 
   # @param path
   # @param status http status code
   # @param code {req resp {}}
   proc add_status_code_interceptor {path status code} {
-    register_ns_status_code_interceptor $path $status $code
+    register_ns_status_code_interceptor $path $status [get_handler $code 2 "status interceptor"]
   }
 
   proc add_route {method path args} {
@@ -547,9 +514,47 @@ namespace eval ::tfast {
     register_route $method $path $actions
   }
 
-  proc serve {host port workers {backend "pure"}} {
-    set serve "::tfast::http::backend::${backend}::serve"
-    $serve $host $port $workers
+  # Register a websocket
+  # @param handler {event sock data {}}. event is open (data is a dict with
+  #   path, params, query, headers and remote), text, binary or close
+  proc add_websocket {path handler} {
+    lassign [get_handler $handler 3 "websocket handler"] code_type code
+    register_route get $path [list [dict create \
+                                      code_type $code_type \
+                                      handler $code \
+                                      action_type action]] true
+  }
+
+  # Send a message to a websocket
+  # @param type text or binary
+  # @return false when it is closed
+  proc ws_send {sock data {type text}} {
+    ::tfast::http::server::wssend $sock $data $type
+  }
+
+  # Close a websocket
+  proc ws_close {sock {code 1000} {reason ""}} {
+    ::tfast::http::server::wsclose $sock $code $reason
+  }
+
+  # Start the server, returns when it stops
+  # @param args -host -port -workers -app -log -maxconn -maxperip -maxbody
+  #   -grace -console
+  proc serve {args} {
+    if {[llength $args] % 2} {
+      return -code error "serve: option without a value"
+    }
+    set opts [dict create]
+    foreach {k v} $args {
+      if {$k eq "-backend"} {
+        return -code error "serve: -backend was removed, the server is always tjit"
+      }
+      if {![string match -* $k]} {
+        return -code error "serve: expected an option but got \"$k\""
+      }
+      dict set opts [string range $k 1 end] $v
+    }
+    ::tfast::http::server::serve $opts
   }
 
   proc render {args} {

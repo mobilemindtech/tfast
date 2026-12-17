@@ -2,6 +2,11 @@ app:
   name: tfast
   description: Web Framework
   testdir: ./tests
+requirements:
+  packages:
+    - Thread
+    - logger
+    - sha1
 dependencies:
-  - https://github.com/mobilemindtech/tcl-sjson.git
-  - https://github.com/mobilemindtech/tcl-tools.git
+  - https://github.com/mobilemindtech/tjit.git#dd8892a3e6f03c275af739bb4ae2bcc6c8df740d
+  - https://github.com/mobilemindtech/tcl-tools.git#6a10e273831d19b864f2220d2f7a3f5d8f25a912

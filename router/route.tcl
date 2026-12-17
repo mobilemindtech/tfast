@@ -66,12 +66,8 @@ namespace eval ::tfast::router {
 	}
 
 	method clone {} {
-	    variable allowed_props
-	    set route [Route new]
-	    foreach name $allowed_props {
-		$route prop $name [my prop $name]
-	    }
-	    return $route
+	    set route [[info object class [self]] new]
+	    $route from_dict [my to_dict]
 	}
     }
 }

@@ -1,3 +1,4 @@
+package require TclOO
 package require tools
 
 namespace import ::tools::props::*
@@ -11,91 +12,86 @@ namespace eval ::tfast::http {
 
     superclass Props
 
+    # @param args pairs of names and values, the names with or without -
     constructor {args} {
 
       next body \
-    headers \
-    status \
-    content-type \
-    file \
-    websocket \
-    tpl-name \
-    tpl-path \
-    tpl-text \
-    tpl-json \
-    tpl-json-list \
-    ctx \
-    controller \
-    action
+        headers \
+        status \
+        content-type \
+        file \
+        binary \
+        stream \
+        error \
+        websocket \
+        ws-handler \
+        tpl-name \
+        tpl-path \
+        tpl-text \
+        tpl-json \
+        tpl-json-list \
+        ctx \
+        controller \
+        action
+
+      ::tfast::http::track [self]
 
       my prop status 200
-      my prop content-type text/plain
-      my prop headers [dict create]
+      my prop headers {}
+
+      set ctype {}
+      set default text/plain
 
       foreach {k v} $args {
+        set k [string trimleft $k -]
         switch -- $k {
-          -status
-          - status  {
-            my prop status $v
-          }
-          -body
-          - body {
+          json {
             my prop body $v
+            set default application/json
           }
-          -content-type
-          - content-type {
-            my prop content-type $v
+          text {
+            my prop body $v
+            set default text/plain
           }
-          -headers
-          - headers {
-            my prop headers $v
+          html {
+            my prop body $v
+            set default text/html
           }
-          -json
-          - json {
-            my props body $v content-type {application/json}
+          binary {
+            # bytes, sent as they are
+            my props body $v binary true
+            set default application/octet-stream
           }
-          -text
-          - text {
-            my props body $v content-type {text/plain}
-          }
-          -html
-          - html {
-            my props body $v content-type {text/html}
-          }
-          -file
-          - file {
+          file {
+            # the content type comes from the extension
             my prop file $v
+            set default {}
           }
-          -ctx
-          - ctx
-          - -model
-          - model {
+          model {
             my prop ctx $v
           }
-          -tpl-name
-          - tpl-name
-          - -view
-          - view {
-            my props tpl-name $v content-type {text/html}
+          view - tpl-name {
+            my prop tpl-name $v
+            set default text/html
           }
-          -tpl-path
-          - tpl-path {
-            my props tpl-path $v content-type {text/html}
+          tpl-path - tpl-text {
+            my prop $k $v
+            set default text/html
           }
-          -tpl-text
-          - tpl-text {
-            my props tpl-text $v content-type {text/html}
+          tpl-json {
+            my prop tpl-json $v
+            set default application/json
           }
-          -tpl-json
-          - tpl-json {
-            my props tpl-json $v content-type {application/json}
+          content-type {
+            set ctype $v
           }
-          -websocket
-          - websocket {
-            my prop websocket $v
+          default {
+            my prop $k $v
           }
         }
       }
+
+      my prop content-type [expr {$ctype ne "" ? $ctype : $default}]
     }
 
     method body {args} {
@@ -106,13 +102,12 @@ namespace eval ::tfast::http {
       my prop status {*}$args
     }
 
+    # Get or set a header, whatever the case of its name
     method header {name args} {
-      set headers [my prop headers]
       if {[llength $args] > 0} {
-        dict set headers $name [lindex $args 0]
-        my prop headers $headers
+        my prop headers [::tfast::http::header_set [my prop headers] $name [lindex $args 0]]
       } else {
-        dicts get $headers $name {}
+        ::tfast::http::header_get [my prop headers] $name
       }
     }
 
@@ -122,6 +117,14 @@ namespace eval ::tfast::http {
 
     method content-type {args} {
       my prop content-type {*}$args
+    }
+
+    # Add a cookie
+    # @param args see format_cookie
+    method cookie {name value args} {
+      my prop headers [list {*}[my prop headers] \
+                         Set-Cookie [::tfast::http::format_cookie $name $value {*}$args]]
+      return [self]
     }
   }
 }

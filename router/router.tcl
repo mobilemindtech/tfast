@@ -1,5 +1,3 @@
-#!/bin/tclsh
-
 package require logger 0.3
 package require TclOO
 package require tools
@@ -25,8 +23,9 @@ namespace eval ::tfast::router {
 	set_routes \
 	find_recovers \
 	find_interceptors \
-	get_uri_query \
-	find_ns_middlewares
+	find_ns_middlewares \
+	find_methods \
+	ns_match
 
   variable log
   variable routes
@@ -34,7 +33,6 @@ namespace eval ::tfast::router {
   variable NsMiddlewareLeaveList
   variable NsRecoverInterceptorList
   variable NsStatusCodeInterceptorList
-  variable PublicPaths
 
   set log [logger::init tfast::router]
   set routes {}
@@ -50,6 +48,9 @@ namespace eval ::tfast::router {
     variable NsRecoverInterceptorList
     variable NsStatusCodeInterceptorList
 
+    foreach route $routes {
+      $route destroy
+    }
     set routes {}
     set NsMiddlewareLeaveList {}
     set NsMiddlewareEnterList {}
@@ -60,7 +61,7 @@ namespace eval ::tfast::router {
     #@param method
     #@param path
     #@param code_actions list of  {code_type {lambda,proc} action_type {middleware,action}, handler {code,proc}}
-  proc register_route {method path actions} {
+  proc register_route {method path actions {websocket false}} {
 
     variable routes
 
@@ -95,26 +96,55 @@ namespace eval ::tfast::router {
 		       handler $handler \
 		       enter $enter_list \
 		       leave $leave_list \
-		       handler_type $handler_type]
+		       handler_type $handler_type \
+		       websocket $websocket]
 
     set results [prepare_route $route]
     set routes [list {*}$routes {*}$results]
   }
 
-  proc find_ns_middlewares {type path} {
-    variable NsMiddlewareEnterList
-    variable NsMiddlewareLeaveList
-    switch $type {
-      enter {
-        return [dicts get $NsMiddlewareEnterList $path {}]
+  # Test if a namespace contains a path
+  #
+  # The namespace /api contains /api and all below it. * contains
+  # everything, and a segment like :id matches any one.
+  # @param ns the path of the namespace
+  # @param path path of a request or of a route
+  proc ns_match {ns path} {
+    set segments [lsearch -all -inline -not -exact [split $path /] {}]
+    set i -1
+    foreach part [split $ns /] {
+      if {$part eq ""} continue
+      if {$part eq "*"} {
+        return true
       }
-      leave {
-        return [dicts get $NsMiddlewareLeaveList $path {}]
+      incr i
+      if {$i >= [llength $segments]} {
+        return false
       }
-      default {
-        return {}
+      if {![string match :* $part] && ![string equal -nocase $part [lindex $segments $i]]} {
+        return false
       }
     }
+    return true
+  }
+
+  # Middlewares of the namespaces that contain a path
+  # @param type enter or leave
+  # @return list of {code_type code}
+  proc find_ns_middlewares {type path method} {
+    variable NsMiddlewareEnterList
+    variable NsMiddlewareLeaveList
+    set results {}
+    dict for {ns items} [expr {$type eq "enter" ? $NsMiddlewareEnterList : $NsMiddlewareLeaveList}] {
+      if {![ns_match $ns $path]} continue
+      foreach it $items {
+        lassign $it md_method code
+        if {$md_method eq "any" || [string equal -nocase $md_method $method]} {
+          lappend results $code
+        }
+      }
+    }
+    return $results
   }
 
     #@param path ns path
@@ -159,30 +189,6 @@ namespace eval ::tfast::router {
     dict set NsStatusCodeInterceptorList $path $l
   }
 
-  proc get_uri_query {uri} {
-    set parts [split $uri ?]
-    set queries [lindex $parts 1]
-    set requestQuery [dict create]
-
-    foreach {_ k v} [regexp -all -inline {[\?|&](.+?)=(.+?)&?} $uri] {
-      dict set requestQuery $k $v
-    }
-
-	#puts "::> queries = $requestQuery"
-
-	#foreach var [split $queries "&"] {
-	#    if { [string trim $var] == "" } {
-	#	continue
-	#    }
-	#    regexp {(\w+)=(\w+)} $var -> k v
-	#set param [split $var "="]
-	#set k [lindex $param 0]
-	#set v [lindex $param 1]
-	#    dict set requestQuery $k $v
-	#}
-    return $requestQuery
-  }
-
     # Extract route regexp and path variables
     #
     # @param route_path
@@ -209,7 +215,7 @@ namespace eval ::tfast::router {
 		# find path var and regex
 		#regexp -nocase {:([a-zA-Z_]*\(?/?)(\(.+\))?} $part -> param re
 		# find by ^:(<var name>)(<pattern>)?
-        regexp -nocase {:([a-zA-Z_\-]+)(\(.+\))?} $part -> param re
+        regexp -nocase {:([a-zA-Z_][\w\-]*)(\(.+\))?} $part -> param re
 		#puts "::> param=$param, re=$re"
 
 		# empty regex
@@ -226,16 +232,20 @@ namespace eval ::tfast::router {
         set route "$route/($re)"
 
         lappend variables $param $re
+      } elseif {$part eq "*" && $i == $n - 1} {
+		# the rest of the path
+        set route "${route}(?:/(.*))?"
+        lappend variables * .*
       } else {
-		# no path var
-        set route "$route/$part"
+		# no path var: the text as it is
+        set route "$route/[regsub -all {[][\\.^$*+?(){}|]} $part {\\&}]"
       }
     }
 
     if {$route == ""} {
       set route ^/$
-    } elseif {[string match {*/\*} $route]} {
-      set route "^${route}"
+    } elseif {[lindex $variables end-1] eq "*"} {
+      set route "^${route}$"
     } else {
       set route "^${route}/?$"
     }
@@ -274,7 +284,8 @@ namespace eval ::tfast::router {
     if {[$route has_subroutes]} {
 
       if {[$route present handler]} {
-        $route prop path $route_path
+        lassign [extract_route_and_variables $route_path] re_path variables
+        $route props path $route_path repath $re_path variables $variables
         lappend routes $route
       }
 
@@ -300,6 +311,8 @@ namespace eval ::tfast::router {
 		    enter $enter_all \
 		    leave $leave_all \
 		    websocket [dicts get $subroute_cfg websocket false] \
+		    controller [dicts get $subroute_cfg controller {}] \
+		    action [dicts get $subroute_cfg action {}] \
 		    path [dict get $subroute_cfg path]
 
         set rds [prepare_route [$subroute to_dict] $route_path]
@@ -315,12 +328,6 @@ namespace eval ::tfast::router {
       lassign $result rePath variables
 	    #set rePath [lindex $result 0]
 	    #set variables [lindex $result 1]
-
-	    # remove end / if need, and add regex to do / optional
-      if {[string match -nocase */ $route_path]} {
-		#set rePath "[string range $rePath 0 end-1](/?)$"
-		#set route_path [string range $route_path 0 end-1]
-      }
 
       $route prop path $route_path
       $route prop repath $rePath
@@ -394,49 +401,21 @@ namespace eval ::tfast::router {
   }
 
     # add ns middlewares on route
+    # @param path the path of the request, not of the route: a namespace
+    #   holds whatever the route that answers (/:page answers /admin too)
     # @param route Route
-  proc configure_route_middlewares {method route} {
-    variable NsMiddlewareLeaveList
-    variable NsMiddlewareEnterList
-
-    set results_enter {}
-    set results_leave {}
-    set rpath [$route prop path]
-	# {method {code_type lambda,proc}}
-    dict for {md_path var} $NsMiddlewareEnterList {
-      foreach it $var {
-        lassign $it md_method code
-        if {$md_method == "any" || [string match -nocase $md_method $method]} {
-          if {[regexp $md_path $rpath]} {
-            lappend results_enter $code
-          }
-        }
-      }
-    }
-    dict for {md_path var} $NsMiddlewareLeaveList {
-      foreach it $var {
-        lassign $it md_method code
-        if {$md_method == "any" || [string match -nocase $md_method $method]} {
-          if {[regexp $md_path $rpath]} {
-            lappend results_leave $code
-          }
-        }
-      }
-    }
-
-    $route propmerge enter $results_enter
-    $route propmerge leave $results_leave
+  proc configure_route_middlewares {method path route} {
+    $route propmerge enter [find_ns_middlewares enter $path $method]
+    $route propmerge leave [find_ns_middlewares leave $path $method]
   }
 
-  proc configure_route_recovers {route} {
-    set rpath [$route prop path]
-    set results [find_recovers $rpath]
+  proc configure_route_recovers {path route} {
+    set results [find_recovers $path]
     $route propmerge recovers $results
   }
 
-  proc configure_route_interceptors {route} {
-    set rpath [$route prop path]
-    set results [find_interceptors $rpath "*"]
+  proc configure_route_interceptors {path route} {
+    set results [find_interceptors $path "*"]
     $route propmerge interceptors $results
   }
 
@@ -444,7 +423,7 @@ namespace eval ::tfast::router {
     variable NsStatusCodeInterceptorList
     set results {}
     dict for {path codes} $NsStatusCodeInterceptorList {
-      if {[regexp $path $rpath]} {
+      if {[ns_match $path $rpath]} {
         foreach it $codes {
           lassign $it status code
           if {$status == $status_code || $status_code == "*"} {
@@ -464,85 +443,68 @@ namespace eval ::tfast::router {
   proc find_recovers {rpath} {
     variable NsRecoverInterceptorList
     set results {}
-    dict for {path code} $NsRecoverInterceptorList {
-      if {[regexp $path $rpath]} {
-        lappend results $code
+    dict for {path codes} $NsRecoverInterceptorList {
+      if {[ns_match $path $rpath]} {
+        lappend results {*}$codes
       }
     }
     return $results
   }
 
+  # Find the route of a method and path
+  #
+  # The route whose path is the same wins, else the first that matches.
+  # @return a copy of the route, with its params and middlewares, or an
+  #   empty string. The caller destroys it
   proc route_match {method path} {
 
     variable routes
-    variable log
 
-    set variables {}
-
-	#puts "match $path $method, [llength $routes]"
-
-    set routes_match {}
+    set found {}
 
     foreach route $routes {
+      if {![$route has_method $method]} continue
+      set values [regexp -nocase -inline [$route prop repath] $path]
+      if {[llength $values] == 0} continue
 
-      set repath [$route prop repath]
-      set results [regexp -nocase -all -inline $repath $path]
-      if {[llength $results] == 0} {
-		#puts "not match $path == $repath"
-        continue
+      set exact [expr {[$route prop path] eq $path}]
+      if {$found eq "" || $exact} {
+        set found $route
+        set found_values $values
       }
-
-      if {![$route has_method $method]} {
-        continue
-      }
-
-      lappend routes_match $route
+      if {$exact} break
     }
 
-	#puts "::> [lmap it $routes_match {$it prop path}]"
-
-    set route_found {}
-
-    if {[llength $routes_match] == 1} {
-      set route_found [lindex $routes_match 0]
-    } elseif {[llength $routes_match] > 1} {
-
-	    # search exact route
-      foreach route $routes_match {
-        if {[$route prop path] == $path} {
-          set route_found $route
-          break
-        }
-      }
-
-	    # or else get first route
-      if {![info object isa object $route_found] || ![info object class $route_found Route]} {
-        set route_found [lindex $routes_match 0]
-      }
+    if {$found eq ""} {
+      return {}
     }
 
-    if {[info object isa object $route_found] && [info object class $route_found Route]} {
-      set variables [$route_found prop variables]
-      set n [llength $variables]
-      set vars {}
-
-      set i 0
-      foreach {var _} $variables {
-        set val [lindex $results [incr i]]
-        lappend vars $var $val
-      }
-
-      set ret [$route_found clone]
-      $ret prop params $vars
-
-      configure_route_middlewares $method $ret
-      configure_route_recovers $ret
-      configure_route_interceptors $ret
-
-      return $ret
+    set params {}
+    foreach {name _} [$found prop variables] value [lrange $found_values 1 end] {
+      # a slash that came encoded (see split_target)
+      dict set params $name [string map {%2F /} $value]
     }
 
-    return {}
+    set ret [$found clone]
+    $ret prop params $params
+
+    configure_route_middlewares $method $path $ret
+    configure_route_recovers $path $ret
+    configure_route_interceptors $path $ret
+
+    return $ret
+  }
+
+  # The methods of the routes that match a path
+  proc find_methods {path} {
+    variable routes
+    set methods {}
+    foreach route $routes {
+      if {[regexp -nocase [$route prop repath] $path]} {
+        lappend methods {*}[split [string toupper [$route prop methods]] ,]
+      }
+    }
+    lsort -unique $methods
   }
 
   proc print_routes {} {
