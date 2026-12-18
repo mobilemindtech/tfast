@@ -24,17 +24,18 @@ putFile $tmp/app.tcl [string map [list @ROOT@ [list $root] @WWW@ [list $tmp/www]
     cd @ROOT@
     source tfast.tcl
     namespace import ::tfast::*
+    namespace import ::tfast::middleware::*
     logger::setlevel critical
 
     tfast register public dir @WWW@
 
-    tfast get / {req { render -text "hello\n[$req method] [$req prop target]\n" }}
-    tfast get /hello/:name {req { render -text "hello, [$req params name]\n" }}
+    tfast get / {req { render -text "hello\n[req method $req] [req target $req]\n" }}
+    tfast get /hello/:name {req { render -text "hello, [req params $req name]\n" }}
     tfast post /echo {req {
-        set n [$req cookies visits 0]
+        set n [req cookies $req visits 0]
         set n [expr {[string is integer -strict $n] ? $n + 1 : 1}]
-        set resp [render -text "params: [dict merge [$req query] [$req form]]\nbody: [string length [$req body]] bytes\n"]
-        $resp cookie visits $n -maxage 3600
+        set resp [render -text "params: [dict merge [req query $req] [req form $req]]\nbody: [string length [req body $req]] bytes\n"]
+        resp cookie $resp visits $n -maxage 3600
     }}
     proc Counter {n} {
         yield
@@ -44,7 +45,7 @@ putFile $tmp/app.tcl [string map [list @ROOT@ [list $root] @WWW@ [list $tmp/www]
         return ""
     }
     tfast get {/count/:n([0-9]+)} {req {
-        coroutine ::stream[incr ::streams] Counter [$req params n]
+        coroutine ::stream[incr ::streams] Counter [req params $req n]
         render -stream ::stream$::streams
     }}
     tfast websocket /ws {event sock data {
@@ -55,7 +56,7 @@ putFile $tmp/app.tcl [string map [list @ROOT@ [list $root] @WWW@ [list $tmp/www]
         if {$event eq "text" && $data eq "bye"} { ws_close $sock 1000 done }
     }}
     tfast ns /private -enter {req {
-        if {[$req query key] eq "1"} { return $req }
+        if {[req query $req key] eq "1"} { return $req }
         render -status 401 -text denied
     }}
     tfast websocket /private/ws {event sock data {}}
@@ -68,24 +69,28 @@ putFile $tmp/app.tcl [string map [list @ROOT@ [list $root] @WWW@ [list $tmp/www]
     tfast get /nobody {req { render -status 204 -text ignored }}
     tfast get /binary {req { render -binary [binary format H* 00ff80e9] }}
     tfast get /utf8 {req { render -text "ol\u00e1" }}
-    tfast post /utf8 {req { render -text "[string length [$req body]] [string length [$req raw-body]]" }}
+    tfast post /utf8 {req { render -text "[string length [req body $req]] [string length [req raw $req]]" }}
     tfast get /file {req { render -file [file join @WWW@ data.txt] -content-type text/x-data }}
     tfast get /nofile {req { render -file /does/not/exist }}
-    tfast post /size {req { render -text "[string length [$req raw-body]] [string length [$req body]] [expr {[$req bodyfile] ne ""}]" }}
+    tfast post /size {req { render -text "[string length [req raw $req]] [string length [req body $req]] [expr {[req bodyfile $req] ne ""}]" }}
     tfast post /upload {req {
         set out ""
-        foreach p [$req multipart] { append out "[dict get $p name]=[dict get $p filename]:[dict get $p data];" }
+        foreach p [req multipart $req] { append out "[dict get $p name]=[dict get $p filename]:[dict get $p data];" }
         render -text $out
     }}
-    tfast get /cookies {req { render -text "[$req cookies a]|[$req cookies b]|[$req query x]" }}
-    tfast get /items/:id/* {req { render -text "[$req params id] [$req params *] [$req path]" }}
+    tfast get /cookies {req { render -text "[req cookies $req a]|[req cookies $req b]|[req query $req x]" }}
+    tfast get /items/:id/* {req { render -text "[req params $req id] [req params $req *] [req path $req]" }}
     tfast get /thread {req { render -text [thread::id] }}
-    tfast get /objects {req {
-        render -text [llength [concat [info class instances ::tfast::http::Request] \
-            [info class instances ::tfast::http::Response] [info class instances ::tfast::router::Route]]]
-    }}
+    tfast ns /auth {
+        use / {enter {req { return $req }}}
+    }
+    tfast get /auth/basic [basic_auth users {ana s3cr3t}] {req { render -text "user [req get $req user]" }}
+    tfast get /auth/bearer [bearer_auth tokens {tk1 bob}] {req { render -text "user [req get $req user]" }}
+    tfast get /limited [rate_limit limit 3 per 60] {req { render -text ok }}
+    tfast post /form [form_body] {req { render -text [req form $req] }}
+    tfast post /json [json_body required 1] {req { render -text [req get $req json] }}
     tfast get /stop {req { tfast stop; render -text bye }}
-    tfast ns /recovered -recover {req resp { render -status 200 -text "recovered: [$resp prop error]" }}
+    tfast ns /recovered -recover {req resp { render -status 200 -text "recovered: [resp error $resp]" }}
     tfast get /recovered {req { error boom }}
     tfast 404 /custom {req resp { render -status 404 -text "custom 404" }}
 
@@ -116,7 +121,7 @@ proc startServer {port args} {
 }
 set P [freePort]
 set P2 [freePort]
-set pids [list [startServer $P -log $tmp/access.log] [startServer $P2 -maxperip 2 -maxbody 100]]
+set pids [list [startServer $P -log $tmp/access.log] [startServer $P2 -maxperip 2 -maxbody 100 -maxform 10]]
 
 # send data, return everything received until the server closes or is
 # silent for ms
@@ -522,14 +527,23 @@ test server-9.5 {render -file: the content type given, Range, 404} -body {
     list [codes $r] [bodyOf $r] [hdr $r content-type] [codes [get /nofile]]
 } -result {206 012 {text/x-data; charset=utf-8} 404}
 
-test server-9.6 {the objects of a request are destroyed after it} -body {
-    foreach path {/ /hello/x /nowhere /error /recovered /public/data.txt /tagged} { get $path }
-    set a [bodyOf [get /objects]]
-    for {set i 0} {$i < 5} {incr i} {
-        foreach path {/ /hello/x /nowhere /error /recovered /public/data.txt /tagged} { get $path }
-    }
-    expr {[bodyOf [get /objects]] - $a}
-} -result 0
+test server-9.6 {middlewares: basic and bearer auth, rate limit, form, JSON, -maxform} -body {
+    set basic [binary encode base64 ana:s3cr3t]
+    set bad [binary encode base64 ana:x]
+    set a [list [codes [get /auth/basic]] [hdr [get /auth/basic] www-authenticate] \
+               [bodyOf [get /auth/basic "Authorization: Basic $basic\r\n"]] \
+               [codes [get /auth/basic "Authorization: Basic $bad\r\n"]]]
+    set b [list [codes [get /auth/bearer]] [bodyOf [get /auth/bearer "Authorization: Bearer tk1\r\n"]] \
+               [codes [get /auth/bearer "Authorization: Bearer tk2\r\n"]]]
+    set l [lmap i {1 2 3 4} { codes [get /limited] }]
+    set form "a=1&b=%C3%A9"
+    set f [bodyOf [exchange "POST /form HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: [string length $form]\r\nConnection: close\r\n\r\n$form"]]
+    set f2 [codes [exchange "POST /form HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: [string length $form]\r\nConnection: close\r\n\r\n$form" $P2]]
+    set j [bodyOf [exchange "POST /json HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}"]]
+    set j2 [codes [exchange "POST /json HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{x}"]]
+    set j3 [codes [exchange "POST /json HTTP/1.1\r\nHost: t\r\nContent-Type: text/plain\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"]]
+    list $a $b $l [encoding convertfrom utf-8 $f] $f2 $j $j2 $j3
+} -result [list {401 {Basic realm="restricted", charset="UTF-8"} {user ana} 401} {401 {user bob} 401} {200 200 200 429} "a 1 b \u00e9" 413 {a 1} 400 415]
 
 test server-9.7 {public files: GET and HEAD only} -body {
     set r [exchange "POST /public/data.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]

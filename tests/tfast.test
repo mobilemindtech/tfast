@@ -1,8 +1,6 @@
 #!/usr/bin/env tclsh
 
 package require tcltest
-package require uuid
-package require coroutine
 package require tools
 
 source [file join [file dirname [file normalize [info script]]] .. tfast.tcl]
@@ -10,55 +8,32 @@ logger::setlevel critical
 
 namespace import ::tcltest::*
 namespace import ::tfast::*
-namespace import ::tools::assert::*
+namespace import ::tfast::http::*
 
 proc setup {} {
   tfast cleanup
 }
 
+proc match {method path {key path}} {
+  set r [tfast route match $method $path]
+  expr {$r eq "" ? "" : [dict get $r $key]}
+}
+
 test test-simple-routes {} -setup {setup} -body {
-
   tfast get / {req {}}
-  set result [tfast route match GET /]
-  assert-eq {^/$} [$result prop repath]
-
   tfast post / {req {}}
-  set result [tfast route match POST /]
-  assert-eq {^/$} [$result prop repath]
-
   tfast get /:id {req {}}
-  set result [tfast route match GET /1]
-  assert-eq {^/([^/]+)/?$} [$result prop repath]
-
   tfast get {/user/:id([0-9]+)} {req {}}
-  set result [tfast route match GET /user/1]
-  assert-eq {^/user/([0-9]+)/?$} [$result prop repath]
+  list [match GET /] [match POST /] [match GET /1] [match GET /user/1] [match GET /user/x] [match PUT /]
+} -result {/ / /:id {/user/:id([0-9]+)} {} {}}
 
-  return true
-} -result true
-
-test test-middleware-routes {} -setup {setup} -body {
-
-    # middleware -> route -> middleware
+test test-middleware-routes {enter, action, leave} -setup {setup} -body {
   tfast post /app {req {}} {req {}} {req resp {}}
-
-  set result [tfast route match POST /app]
-
-  assert-eq /app [$result prop path]
-
-  return true
-
-} -result true
+  set r [tfast route match POST /app]
+  list [dict get $r path] [llength [dict get $r enter]] [llength [dict get $r leave]] [dict get $r handler]
+} -result {/app 1 1 {req resp {}}}
 
 test test-ns-interceptors {} -setup {setup} -body {
-
-    #tfast any ...
-    #tfast get,post ...
-
-    # namespace middleware
-    # -recover catch all errors
-    # -status 404 catch only 404 and can recover by self
-    # -method is applied only enter or leave
   tfast ns /api/v1 \
     -method get,post \
     -enter {req {}} \
@@ -66,111 +41,80 @@ test test-ns-interceptors {} -setup {setup} -body {
     -recover {req resp {}} \
     -status 404 {req resp {}} \
     -status 500 {req resp {}}
-
   tfast get /api/v1 {req {}}
-
   tfast 400 /api/v1 {req resp {}}
-
-  set result [tfast route match GET /api/v1]
-  assert-non-empty $result
-  assert-eq 1 [$result proplist enter length]
-  assert-eq 1 [$result proplist leave length]
-  assert-eq 1 [$result proplist recovers length]
-  assert-eq 3 [$result propdict interceptors size]
-
-  assert-eq 1 [llength [$result propdict interceptors get 404]]
-  assert-eq 1 [llength [$result propdict interceptors get 400]]
-  assert-eq 1 [llength [$result propdict interceptors get 500]]
-  assert-eq 0 [llength [$result propdict interceptors get 401 {}]]
-
-  return true
-} -result true
+  set r [tfast route match GET /api/v1]
+  set i [dict get $r interceptors]
+  list [llength [dict get $r enter]] [llength [dict get $r leave]] [llength [dict get $r recovers]] \
+    [lsort [dict keys $i]] [llength [dict get $i 404]] [dict exists $i 401]
+} -result {1 1 1 {400 404 500} 1 0}
 
 test test-dsl {} -setup {setup} -body {
-
   tfast ns /api {
-
     enter / {req {}}
-
     leave / {req resp {}}
-
     recover / { req resp {}}
-
     404 / {req resp {}}
-
     get / {req {}}
-
     post / {req {}}
-
     any /anything {req {}}
-
     put,delete /:id {req {}}
-
     ns /user {
       get /:id {req { }}
       post / {req {}}
     }
   }
-
-  set result [tfast route match GET /api]
-  assert-ne "" $result "/api get"
-  assert-eq /api/ [$result prop path]
-
-  set result [tfast route match POST /api]
-  assert-ne "" $result "/api post"
-  assert-eq /api/ [$result prop path]
-
-  set result [tfast route match GET /api/anything]
-  assert-ne "" $result "/api/anything get"
-  assert-eq /api/anything [$result prop path]
-
-  set result [tfast route match DELETE /api/1]
-  assert-ne "" $result "/api/1 delete"
-  assert-eq /api/:id [$result prop path]
-
-  set result [tfast route match PUT /api/1]
-  assert-ne "" $result "/api/1 put"
-  assert-eq /api/:id [$result prop path]
-
-  set result [tfast route match GET /api/1]
-  assert-eq "" $result "/api/1 get not found"
-
-  set result [tfast route match GET /api/user/1]
-  assert-ne "" $result "/api/user/1 get"
-  assert-eq /api/user/:id [$result prop path]
-
-  set result [tfast route match POST /api/user]
-  assert-ne "" $result "/api/user post"
-  assert-eq /api/user/ [$result prop path]
-
-  set result [tfast route match DELETE /api/user/1]
-  assert-eq "" $result "/api/user delete not found"
-
-  return true
-
-} -result true
-
+  lmap {m p} {
+    GET /api  POST /api  GET /api/anything  DELETE /api/1  PUT /api/1  GET /api/1
+    GET /api/user/1  POST /api/user  DELETE /api/user/1
+  } { match $m $p }
+} -result {/api/ /api/ /api/anything /api/:id /api/:id {} /api/user/:id /api/user/ {}}
 
 test test-route-params {names with digits, patterns, the rest of the path, encoded slashes} -setup {setup} -body {
   tfast get /v/:id2 {req {}}
   tfast get {/n/:n([0-9]+)} {req {}}
   tfast get /f/:dir/* {req {}}
-  lmap path {/v/a%2Fb /n/12 /n/x /f/d/e/g /f/d} {
-    set route [tfast route match GET $path]
-    expr {$route eq "" ? "none" : [$route prop params]}
+  lmap path {/v/a%2Fb /n/12 /n/x /f/d/e/g /f/d /f/d/ /f/d/e/} {
+    set r [tfast route match GET $path]
+    expr {$r eq "" ? "none" : [dict get $r params]}
   }
-} -result {{id2 a/b} {n 12} none {dir d * e/g} {dir d * {}}}
+} -result {{id2 a/b} {n 12} none {dir d * e/g} {dir d * {}} {dir d * {}} {dir d * e/}}
+
+test test-route-regexp-groups {the groups of a pattern are kept, a bad one is refused} -setup {setup} -body {
+  tfast get {/a/:x((?:ab)+)} {req {}}
+  tfast get {/b/:k(red|blue)/:n} {req {}}
+  list [match GET /a/abab params] [match GET /a/aba] [match GET /b/blue/3 params] [match GET /b/green/3] \
+    [catch {tfast get {/c/:x([)} {req {}}}] [catch {tfast get {/d/:x.json} {req {}}}]
+} -result {{x abab} {} {k blue n 3} {} 1 1}
 
 test test-route-literal {a dot of a route is a dot} -setup {setup} -body {
   tfast get /a.json {req {}}
-  list [expr {[tfast route match GET /a.json] ne ""}] [tfast route match GET /axjson]
-} -result {1 {}}
+  list [match GET /a.json] [match GET /axjson]
+} -result {/a.json {}}
+
+test test-route-case {letter case is ignored, the exact path wins} -setup {setup} -body {
+  tfast get /Users/List {req {}}
+  list [match GET /users/list] [match GET /USERS/LIST/]
+} -result {/Users/List /Users/List}
 
 test test-route-exact {the same path wins over a pattern registered before} -setup {setup} -body {
   tfast get /user/:id {req {}}
   tfast get /user/me {req {}}
-  list [[tfast route match GET /user/me] prop path] [[tfast route match GET /user/1] prop path]
-} -result {/user/me /user/:id}
+  list [match GET /user/me] [match GET /user/1] [match GET /user/ME]
+} -result {/user/me /user/:id /user/:id}
+
+test test-route-first {else the first registered wins} -setup {setup} -body {
+  tfast get /p/:a {req {}}
+  tfast get /p/:b {req {}}
+  tfast get /q/* {req {}}
+  tfast get /q/:x {req {}}
+  list [match GET /p/1 params] [match GET /q/1]
+} -result {{a 1} /q/*}
+
+test test-route-slashes {empty segments are not ignored} -setup {setup} -body {
+  tfast get /admin {req {}}
+  list [match GET //admin] [match GET /admin//] [match GET /admin/]
+} -result {{} {} /admin}
 
 test test-route-any {* answers every method, several at once} -setup {setup} -body {
   tfast * /any {req {}}
@@ -183,24 +127,20 @@ test test-route-any {* answers every method, several at once} -setup {setup} -bo
 
 test test-star-route {* as the path} -setup {setup} -body {
   tfast options * {req {}}
-  lmap p {/ /a /a/b} {expr {[tfast route match OPTIONS $p] ne ""}}
-} -result {1 1 1}
+  lmap p {/ /a /a/b} {match OPTIONS $p params}
+} -result {{* {}} {* a} {* a/b}}
 
-test test-config-routes {subroutes inherit middlewares, the parent answers its own path only} -setup {setup} -body {
-  tfast register routes {{
-    path /p methods get handler {req {}} handler_type lambda enter {{lambda {req {}}}}
-    routes {{path /c methods get handler {req {}} handler_type lambda enter {{lambda {req {}}}}}}
-  }}
-  list [[tfast route match GET /p] proplist enter length] [[tfast route match GET /p/c] proplist enter length] \
-    [tfast route match GET /other]
-} -result {1 2 {}}
+test test-many-routes {a thousand routes} -setup {setup} -body {
+  for {set i 0} {$i < 1000} {incr i} { tfast get /r$i/:id {req {}} }
+  list [match GET /r999/x params] [match GET /r1000/x]
+} -result {{id x} {}}
 
 test test-ns-match {a namespace holds whole segments} -body {
   lmap {ns path} {
     * /a  / /a  /api /api  /api /api/x  /api /apix  /api/ /api  /api/* /api/x
     /u/:id /u/1/x  /u/:id /u  /API /api
   } {::tfast::router::ns_match $ns $path}
-} -match glob -result {true true true true false true true true false true}
+} -result {1 1 1 1 0 1 1 1 0 1}
 
 test test-code-info {the forms of a handler} -setup {
   proc c1 {req} {}
@@ -224,11 +164,11 @@ test test-bad-handlers {refused when registered, not on the first request} -setu
 } -result {1 1 1 1 1 1 1}
 
 test test-serve-options {} -body {
-  lmap o {{-backend pure} {-nope 1} {-port x} {-workers 0} {-port} {port 1}} {
+  lmap o {{-backend pure} {-nope 1} {-port x} {-workers 0} {-port} {port 1} {-maxform -1}} {
     catch {tfast serve {*}$o} e
     set e [lindex [split $e :] 0]
   }
-} -result {serve {unknown serve option "-nope"} {serve option -port} {serve option -workers} serve serve}
+} -result {serve {unknown serve option "-nope"} {serve option -port} {serve option -workers} serve serve {serve option -maxform}}
 
 test test-split-target {decoding, dot segments, absolute form} -body {
   lmap t {/a%20b?x=1 /a/../b /a/./b/.. /%2e%2e/x /a%2Fb http://h/x?y=1#z http://h / /a/ /?a?b} {
@@ -245,6 +185,15 @@ test test-cookies {values that would break the header are refused} -body {
   list [catch {::tfast::http::format_cookie a "x;y"}] [catch {::tfast::http::format_cookie "a b" x}] \
     [catch {::tfast::http::format_cookie a x -path "/;x"}] [catch {::tfast::http::format_cookie a x -nope 1}]
 } -result {1 1 1 1}
+
+test test-limits {fields of a query, parts of a multipart} -body {
+  set q [join [lmap i [lsearch -all [lrepeat 1001 x] x] {string cat k$i=1}] &]
+  set m ""
+  for {set i 0} {$i < 1001} {incr i} { append m "--A\r\nContent-Disposition: form-data; name=\"f$i\"\r\n\r\nv\r\n" }
+  append m "--A--\r\n"
+  list [dict size [parse_query $q]] [catch {parse_query $q 1000} e o] [dict get $o -errorcode] \
+    [catch {::tfast::http::parse_multipart {multipart/form-data; boundary=A} $m} e o] [dict get $o -errorcode]
+} -result {1001 1 {TFAST STATUS 413} 1 {TFAST STATUS 413}}
 
 test test-multipart-errors {} -body {
   lmap {type data} {text/plain x {multipart/form-data; boundary=A} x {multipart/form-data; boundary=A} "--A\r\nx"} {

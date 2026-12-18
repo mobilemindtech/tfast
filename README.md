@@ -13,7 +13,7 @@ tfast get / {req {
 }}
 
 tfast get /hello/:name {req {
-  render -text "hello, [$req params name]"
+  render -text "hello, [req params $req name]"
 }}
 
 tfast serve -port 3000
@@ -25,13 +25,14 @@ tfast serve -port 3000
 - [Request](#request)
 - [Response](#response)
 - [Middlewares](#middlewares)
+- [Ready-made middlewares](#ready-made-middlewares)
 - [Interceptors](#interceptors)
 - [Namespaces](#namespaces)
 - [Websockets](#websockets)
 - [Public files](#public-files)
-- [CORS](#cors)
 - [Filters](#filters)
 - [Server](#server)
+- [Performance](#performance)
 - [Other commands](#other-commands)
 - [Tests](#tests)
 
@@ -50,7 +51,7 @@ websockets), [tjit](https://github.com/mobilemindtech/tjit) and
 
 ```tcl
 tfast get /path {req { render -text hello }}
-tfast post /path {req { render -text [$req body] }}
+tfast post /path {req { render -text [req body $req] }}
 tfast get,post /both {req { render }}
 tfast * /any {req { render }}
 ```
@@ -66,13 +67,16 @@ is registered.
 | Path | Matches |
 |---|---|
 | `/user/me` | that path, with or without a `/` at the end |
-| `/user/:id` | one segment: `$req params id` |
-| `/user/:id([0-9]+)` | one segment that matches the regular expression. Write it inside braces |
-| `/files/*` | the rest of the path: `$req params *` |
+| `/user/:id` | one segment: `req params $req id` |
+| `/user/:id([0-9]+)` | one segment that matches the whole regular expression. Write it inside braces |
+| `/files/*` | the rest of the path: `req params $req *` |
 | `*` | every path |
 
 A route with exactly the path of the request wins; else the first registered
-that matches. Letter case is ignored.
+that matches. Letter case is ignored. A parameter that is not `:name` or
+`:name(regexp)`, or a regular expression that does not compile, is an error
+when the route is registered. Routes are kept in a tree of segments: finding
+one does not depend on how many there are.
 
 Without a route for the path the answer is 404; with one for other methods,
 405 with `Allow`. `HEAD` is answered by the `GET` route, and `OPTIONS` by the
@@ -80,31 +84,48 @@ list of methods, unless they have routes of their own.
 
 ## Request
 
-| Method | Result |
-|---|---|
-| `$req method`, `$req path` | `GET`, `/user/1` (decoded, `..` resolved) |
-| `$req is post` | true for that method |
-| `$req params ?name? ?default?` | parameters of the route |
-| `$req query ?name? ?default?` | query string |
-| `$req form ?name? ?default?` | urlencoded form |
-| `$req param name ?default?` | from the route, else the form, else the query |
-| `$req header name` | a header, in any letter case |
-| `$req headers` | all of them, a dict with the names in lower case |
-| `$req cookies ?name? ?default?` | cookies |
-| `$req body` | the body: text, from UTF-8, for text, JSON, XML and forms; else bytes |
-| `$req raw-body` | the body, always bytes |
-| `$req multipart` | parts of a `multipart/form-data` body: a list of dicts `name`, `filename`, `type`, `data` |
-| `$req bodyfile` | the file that holds a large body, else empty. Removed after the answer, unless you move it |
-| `$req content-type`, `$req remote` | content type, address of the client |
+A request is a value: a typed record of
+[tjit](https://github.com/mobilemindtech/tjit) (`::tfast::http::Request`),
+which is also a dict. Read it with `req`, or with `dict get` where speed
+matters (in a `tjit::proc` with an argument `req:::tfast::http::Request`,
+`dict get` reads the field directly).
+
+| Command | Result | Field |
+|---|---|---|
+| `req method $req`, `req path $req` | `GET`, `/user/1` (decoded, `..` resolved) | `method`, `path` |
+| `req is $req post` | true for that method | |
+| `req params $req ?name? ?default?` | parameters of the route | `params` |
+| `req query $req ?name? ?default?` | query string | `query` |
+| `req form $req ?name? ?default?` | fields of a urlencoded or multipart form | |
+| `req files $req` | files of a multipart form: dicts `name`, `filename`, `type`, `data` | |
+| `req param $req name ?default?` | from the route, else the form, else the query | |
+| `req header $req name` | a header, in any letter case | |
+| `req headers $req` | all of them, a dict with the names in lower case | `headers` |
+| `req cookies $req ?name? ?default?` | cookies | |
+| `req body $req` | the body: text, from UTF-8, for text, JSON, XML and forms; else bytes | `body` |
+| `req raw $req` | the body, always bytes | `raw` |
+| `req json $req` | the body parsed as JSON (a dict or a list); 400 if it is not JSON | |
+| `req multipart $req` | parts of a `multipart/form-data` body | |
+| `req bodyfile $req` | the file that holds a large body, else empty. Removed after the answer, unless you move it | `bodyfile` |
+| `req content-type $req`, `req remote $req` | content type, address of the client | `ctype`, `remote` |
+| `req route $req` | the path of the route that answers (`/user/:id`) | `route` |
+| `req get $req key ?default?` | a value that a middleware left | `ctx` |
+| `req set $req key value` | the request with that value | `ctx` |
 
 Without a name, `params`, `query`, `form` and `cookies` return a dict.
+
+`form`, `files`, `multipart` and `json` parse the body each time they are
+called, unless `form_body` or `json_body` did it before; they refuse a body
+larger than `-maxform` (413) and more than 1000 fields.
 
 Parameters come from the client and are decoded: do not use them as file
 names without checking (`:name` can be `../x`).
 
 ## Response
 
-`render` creates the response that the handler returns:
+`render` makes the response that the handler returns, a record
+(`::tfast::http::Response`, fields `status`, `headers`, `body`, `kind`,
+`ctype`, `error`):
 
 | Option | Body |
 |---|---|
@@ -113,13 +134,27 @@ names without checking (`:name` can be `../x`).
 | `-file` | a file: content type from the extension, `ETag`, `Last-Modified`, `Range` |
 | `-stream` | a command called with `next` for each piece of bytes, until it returns an empty string. It is called with `abort` if the client leaves |
 | `-status`, `-headers`, `-content-type` | 200, none and `text/plain` by default |
+| `-cookie {name value ?options?}` | a `Set-Cookie`; can repeat |
+
+`redirect url ?status?` answers 302 (or 301, 303, 307, 308) with `Location`.
+
+A response is a value too: `resp` returns the changed one.
+
+| Command | |
+|---|---|
+| `resp status $resp ?code?` | the status, or the response with another |
+| `resp body $resp ?body?`, `resp content-type $resp ?type?` | the same |
+| `resp header $resp name ?value?` | a header (any case), or the response with it replaced |
+| `resp add $resp name value` | the response with one more header line |
+| `resp vary $resp Vary Origin` | a token added to a list header, once |
+| `resp cookie $resp name value ?options?` | the response with a cookie |
+| `resp headers $resp`, `resp kind $resp`, `resp error $resp` | |
 
 ```tcl
 tfast post /users {req {
   set resp [render -status 201 -json {{"id": 1}}]
-  $resp header Location /users/1
-  $resp cookie session abc -maxage 3600 -secure 1
-  return $resp
+  set resp [resp header $resp Location /users/1]
+  resp cookie $resp session abc -maxage 3600 -secure 1
 }}
 
 proc count {n} {
@@ -142,32 +177,68 @@ are `-maxage`, `-path`, `-domain`, `-secure`, `-httponly` and `-samesite`.
 A handler can also return a list: `{text|html|json BODY ?-status N?
 ?-headers DICT?}` or `{STATUS ?BODY? ?CONTENT-TYPE? ?HEADERS?}`.
 
-Text of 1 KB or more is compressed with gzip when the client accepts it. The
-requests and responses created while a request is answered are destroyed
-after it: do not keep them.
+Text of 1 KB or more is compressed with gzip when the client accepts it.
 
 ## Middlewares
 
-A middleware before the action gets the request and returns it, to go on, or
-a response, to stop there. One after the action gets the request and the
-response, and returns a response.
+A middleware before the action gets the request and returns it (changed or
+not), to go on, or a response, to stop there. One after the action gets the
+request and the response, and returns a response.
 
 ```tcl
 tfast get /account \
-  {req { if {[$req cookies session] eq ""} { render -status 401 } else { set req } }} \
-  {req { render -text account }} \
-  {req resp { $resp header Cache-Control no-store; return $resp }}
+  {req { if {[req cookies $req session] eq ""} { render -status 401 } else { set req } }} \
+  {req { render -text "account of [req get $req user]" }} \
+  {req resp { resp header $resp Cache-Control no-store }}
 ```
 
 The last handler with one argument is the action. The handlers with two
-arguments run after it.
+arguments run after it. Ready-made middlewares can come among them:
+`tfast post /items [json_body] {req {...}}`.
+
+`tfast use PATH ?-method METHODS? MIDDLEWARE ...` registers middlewares for
+a namespace: ready-made ones, or handlers with one argument (before) or two
+(after).
+
+## Ready-made middlewares
+
+```tcl
+namespace import ::tfast::middleware::*
+
+tfast use * [request_id] [security_headers] [cors origin https://app.example credentials 1]
+tfast use /api [bearer_auth check check_token] [rate_limit limit 100 per 60]
+tfast post /api/items [json_body required 1] {req {
+  set item [req json $req]
+  render -status 201 -json ...
+}}
+```
+
+| Middleware | Does |
+|---|---|
+| `cors ?origin LIST? ?methods M? ?headers H? ?expose H? ?credentials 0\|1? ?max-age S?` | answers preflights (204) and adds the headers to the answers. `origin` is `*` or a list: the request's `Origin` is sent back when it is in it. `credentials 1` needs the list |
+| `json_body ?required 0\|1? ?max BYTES?` | a JSON body into `req json` (ctx `json`); 400 if it is not JSON, 415 without JSON when required, 413 above max |
+| `form_body ?max BYTES?` | a urlencoded or multipart form into `req form` and `req files` |
+| `basic_auth ?users {USER PASSWORD ...}? ?check CMD? ?realm R?` | 401 without valid Basic credentials; `CMD user password` returns true to accept. The user goes to ctx `user` |
+| `bearer_auth ?tokens {TOKEN USER ...}? ?check CMD? ?realm R?` | 401 without a valid bearer token; `CMD token` returns its user, or empty. ctx `user` and `token` |
+| `security_headers ?frame F? ?referrer P? ?hsts S? ?csp P? ?coop P?` | `X-Frame-Options DENY`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, and HSTS and CSP if given, unless the answer sets them |
+| `request_id ?header NAME?` | the client's `X-Request-Id` if it is plain, else a new one: in ctx `request_id` and in the answer |
+| `body_limit MAX` | 413 above MAX bytes, for a route or a namespace |
+| `rate_limit ?limit N? ?per S? ?key CMD? ?name NAME?` | 429 with `Retry-After` above N requests per S seconds from one client, counted across workers. `CMD req` returns what is counted (behind a proxy, its header) |
+| `origin_check ?origins LIST?` | 403 to cross-site POST, PUT, PATCH, DELETE and websocket upgrades (`Origin` not allowed, `Sec-Fetch-Site: cross-site`); by default the origin of the `Host` |
+| `etag` | a weak `ETag` for text answers with 200: the server answers 304 to `If-None-Match` |
+
+Passwords and tokens are compared in constant time. Send credentials only
+over TLS (a proxy in front).
+
+A middleware is a dict `{enter HANDLER ?leave HANDLER? ?recover HANDLER?}`:
+write your own the same way.
 
 ## Interceptors
 
 They get the request and the response, and return a response.
 
 ```tcl
-# errors below /api. The message is in the prop error
+# errors below /api. The message: resp error $resp
 tfast recover /api {req resp {
   render -status 500 -json {{"error": true}}
 }}
@@ -179,7 +250,9 @@ tfast 404 * {req resp {
 ```
 
 Without a `recover`, an error is a 500 that says only `Internal Server
-Error`: the details go to the log.
+Error`: the details go to the log. An error raised with
+`::tfast::http::status_error CODE` (a limit, bad JSON) is answered with
+that status instead, without the recovers.
 
 ## Namespaces
 
@@ -200,7 +273,8 @@ tfast ns /api \
 before those of its namespaces.
 
 Routes can be declared inside a namespace. Comments are not allowed in the
-list:
+list, and nothing in it is evaluated: register ready-made middlewares with
+`tfast use /user [basic_auth ...]` outside it.
 
 ```tcl
 tfast ns /user {
@@ -210,7 +284,7 @@ tfast ns /user {
   401 / {req resp { return $resp }}
 
   get / {req { render -text list }}
-  get /:id {req { render -text [$req params id] }}
+  get /:id {req { render -text [req params $req id] }}
   put,delete /:id {req { render }}
   websocket /events {event sock data {}}
 
@@ -242,7 +316,7 @@ On `open` the data is a dict with `path`, `params`, `query`, `headers` and
 
 The middlewares that run before a route also run before the upgrade: use
 them for authentication. Browsers do not apply the same-origin policy to
-websockets, so check `[$req header Origin]` there if you use cookies.
+websockets: with cookies, use `origin_check` there.
 
 ## Public files
 
@@ -255,19 +329,6 @@ tfast register public extension .css,.js,.png
 the first that has the file answers; `index.html` answers for its directory.
 Without `extension`, all are allowed. Files that start with a dot, and paths
 or symbolic links that lead out of the directory, are a 404.
-
-## CORS
-
-```tcl
-namespace import ::tfast::http::middleware::*
-
-tfast ns * -method options \
-  -enter [cors origin https://app.example methods GET,POST headers Content-Type max-age 3600]
-tfast ns * -leave [cors_leave origin https://app.example]
-```
-
-`cors` answers the preflight requests, `cors_leave` adds the origin to the
-answers of the routes. Both are needed.
 
 ## Filters
 
@@ -296,6 +357,7 @@ The procs, or the methods `enter`, `leave` and `recover` of the object, get
 | `-maxconn` | `10000` | connections at once. 503 above it |
 | `-maxperip` | `1024` | connections from one address. `0` for no limit: use it behind a proxy |
 | `-maxbody` | `67108864` | bytes of a request body. 413 above it |
+| `-maxform` | `8388608` | bytes of a body that `req form`, `files`, `multipart` and `json` parse. 413 above it |
 | `-grace` | `10000` | ms that `stop` waits for answers under way |
 | `-console` | `0` | `1`: `quit` on stdin stops the server |
 
@@ -316,11 +378,20 @@ The server handles keep-alive, pipelining, chunked bodies, `Expect`, timeouts
 for slow clients, conditional requests and ranges, and is strict with
 malformed requests. Details and what is missing: [docs/server-backlog.md](docs/server-backlog.md).
 
+## Performance
+
+On one worker, a route that answers a parameter of the path: ~6,800
+requests per second, the same with 2 or 500 routes (the server alone, with
+a handler that does nothing, ~10,000). The request and the response are
+records, and the dispatch, the router and `req` are compiled by tjit: in a
+handler, `dict get $req ...` is the fastest way to read the request.
+
 ## Other commands
 
 - `tfast print -routes | -middlewares | -interceptors | -all`
-- `tfast route match get /path`: a copy of the route, or an empty string.
-  Destroy it after use
+- `tfast route match get /path`: what answers, a dict (`path`, `methods`,
+  `params`, `enter`, `leave`, `recovers`, `interceptors`...), or an empty
+  string
 - `tfast cleanup`: remove routes, middlewares and interceptors
 - `tfast help`
 

@@ -62,7 +62,7 @@ namespace eval ::tfast::http::server {
     # the options of serve, and their defaults
     variable DEFAULTS {
         host localhost port 3000 workers 1 app {} log {} maxconn 10000 maxperip 1024
-        maxbody 67108864 grace 10000 console 0
+        maxbody 67108864 maxform 8388608 grace 10000 console 0
     }
     variable cfg $DEFAULTS
     # in a thread started by serve: the options, and the thread that did
@@ -1188,8 +1188,10 @@ namespace eval ::tfast::http::server {
         variable req; variable conn; variable METHODS
         if {$target eq "*"} { return [list 204 [list allow [join $METHODS ", "]] ""] }
         lassign [::tfast::http::split_target $target] path query
+        # too many fields: 413
+        if {[catch {::tfast::http::parse_query $query $::tfast::http::MAXFIELDS} query]} { return [Status 413] }
         set r [::tfast::http::handle_request [dict create \
-            method $method target $target path $path query [::tfast::http::parse_query $query] \
+            method $method target $target path $path query $query \
             headers [headers] body $body bodyfile [dict get $req bodyfile] \
             remote $conn([dict get $req sock],ip)]]
         if {[lindex $r 3] eq "websocket"} { return [WsAccept [lindex $r 2]] }
@@ -1445,7 +1447,7 @@ namespace eval ::tfast::http::server {
             }
         }
         set cfg [dict merge $DEFAULTS $opts]
-        foreach k {port workers maxconn maxperip maxbody grace} {
+        foreach k {port workers maxconn maxperip maxbody maxform grace} {
             if {![string is integer -strict [dict get $cfg $k]] || [dict get $cfg $k] < 0} {
                 return -code error "serve option -$k: expected a non-negative integer but got \"[dict get $cfg $k]\""
             }
@@ -1454,6 +1456,7 @@ namespace eval ::tfast::http::server {
         set MAXBODY [dict get $cfg maxbody]
         set MAXCONN [dict get $cfg maxconn]
         set MAXPERIP [dict get $cfg maxperip]
+        set ::tfast::http::MAXFORM [dict get $cfg maxform]
     }
 
     # listen in this thread

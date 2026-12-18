@@ -1,580 +1,438 @@
-package require logger 0.3
-package require TclOO
-package require tools
+# router.tcl -- the routes, in a trie of path segments, and the middlewares
+# and interceptors of the namespaces.
+#
+# A route is registered once as a record (Route) in a list, by id; the trie
+# leads from the segments of a path to the ids of the routes that match it,
+# so that finding a route does not depend on how many there are.
+#
+#   node: {s STATIC p PARAMS w WILD r ROUTES}
+#     s  dict: segment in lower case -> node
+#     p  flat list: name pattern node ... (pattern "" any segment, else
+#        an anchored regular expression)
+#     w  ids of the routes whose path ends in /* here
+#     r  ids of the routes whose path ends here
+#
+# The rule of the README: the route whose path is the same (letter case
+# included) wins, else the first registered that matches.
 
-namespace import ::tools::dicts::*
-namespace import ::tools::lists::*
+package require logger 0.3
+package require tjit
 
 namespace eval ::tfast::router {
 
+  namespace import ::tjit::data::record
+
   namespace export \
-	router_cleanup \
-	register_route \
-	register_ns_middleware \
-	register_ns_recover_interceptor \
-	register_ns_status_code_interceptor \
-	route_match \
-	print_routes \
-	print_interceptors \
-	print_middlewares \
-	build_config_routes \
-	build_scaffold_routes \
-	get_routes \
-	set_routes \
-	find_recovers \
-	find_interceptors \
-	find_ns_middlewares \
-	find_methods \
-	ns_match
+    router_cleanup \
+    register_route \
+    register_ns_middleware \
+    register_ns_recover_interceptor \
+    register_ns_status_code_interceptor \
+    route_match \
+    route_info \
+    find_recovers \
+    find_interceptors \
+    find_ns_middlewares \
+    has_ns_middleware \
+    has_interceptors \
+    find_methods \
+    ns_match \
+    path_segments \
+    print_routes \
+    print_interceptors \
+    print_middlewares \
+    get_routes
 
-  variable log
-  variable routes
-  variable NsMiddlewareEnterList
-  variable NsMiddlewareLeaveList
-  variable NsRecoverInterceptorList
-  variable NsStatusCodeInterceptorList
+  # id        its index in Routes
+  # path      as registered (/user/:id)
+  # methods   in upper case; empty: any
+  # handler   the handler as given (for print)
+  # cmd       the command prefix that answers: called with the request
+  # enter     command prefixes of the route's enter middlewares
+  # leave     and of its leave middlewares
+  # ws        a websocket: cmd gets event sock data
+  record Route {
+    id:int path:string methods:list handler:obj cmd:list
+    {enter:list {}} {leave:list {}} {ws:bool 0}
+  }
 
-  set log [logger::init tfast::router]
-  set routes {}
-  set NsMiddlewareEnterList {}
-  set NsMiddlewareLeaveList {}
-  set NsRecoverInterceptorList {}
-  set NsStatusCodeInterceptorList {}
+  variable log [logger::init tfast::router]
+  variable Routes {}
+  variable Root {s {} p {} w {} r {}}
+  # the namespaces: {SEGMENTS METHOD CMD} (METHOD in upper case, ANY for
+  # all), {SEGMENTS CMD}, {SEGMENTS STATUS CMD}
+  variable NsEnter {}
+  variable NsLeave {}
+  variable NsRecover {}
+  variable NsStatus {}
+  # the statuses that have an interceptor: most answers have none
+  variable Statuses {}
 
   proc router_cleanup {} {
-    variable routes
-    variable NsMiddlewareEnterList
-    variable NsMiddlewareLeaveList
-    variable NsRecoverInterceptorList
-    variable NsStatusCodeInterceptorList
-
-    foreach route $routes {
-      $route destroy
-    }
-    set routes {}
-    set NsMiddlewareLeaveList {}
-    set NsMiddlewareEnterList {}
-    set NsRecoverInterceptorList {}
-    set NsStatusCodeInterceptorList {}
-  }
-
-    #@param method
-    #@param path
-    #@param code_actions list of  {code_type {lambda,proc} action_type {middleware,action}, handler {code,proc}}
-  proc register_route {method path actions {websocket false}} {
-
-    variable routes
-
-    set action false
-    set handler {}
-    set handler_type {}
-    set enter_list [lists filter $actions {it {expr {[dict get $it action_type] == "enter"}}}]
-    set leave_list [lists filter $actions {it {expr {[dict get $it action_type] == "leave"}}}]
-    set action_list [lists filter $actions {it {expr {[dict get $it action_type] == "action"}}}]
-
-    if {[llength $action_list] != 1} {
-      return -code error "invalid route action"
-    }
-
-    set action [lindex $action_list 0]
-    set handler [dict get $action handler]
-    set handler_type [dict get $action code_type]
-    set enter_list [lists map $enter_list {it {
-        dicts list $it code_type handler
-    }}]
-    set leave_list [lists map $leave_list {it {
-        dicts list $it code_type handler
-    }}]
-
-    if {$method == "any"} {
-      set method ""
-    }
-
-    set route [dict create \
-		       methods $method \
-		       path $path \
-		       handler $handler \
-		       enter $enter_list \
-		       leave $leave_list \
-		       handler_type $handler_type \
-		       websocket $websocket]
-
-    set results [prepare_route $route]
-    set routes [list {*}$routes {*}$results]
-  }
-
-  # Test if a namespace contains a path
-  #
-  # The namespace /api contains /api and all below it. * contains
-  # everything, and a segment like :id matches any one.
-  # @param ns the path of the namespace
-  # @param path path of a request or of a route
-  proc ns_match {ns path} {
-    set segments [lsearch -all -inline -not -exact [split $path /] {}]
-    set i -1
-    foreach part [split $ns /] {
-      if {$part eq ""} continue
-      if {$part eq "*"} {
-        return true
-      }
-      incr i
-      if {$i >= [llength $segments]} {
-        return false
-      }
-      if {![string match :* $part] && ![string equal -nocase $part [lindex $segments $i]]} {
-        return false
-      }
-    }
-    return true
-  }
-
-  # Middlewares of the namespaces that contain a path
-  # @param type enter or leave
-  # @return list of {code_type code}
-  proc find_ns_middlewares {type path method} {
-    variable NsMiddlewareEnterList
-    variable NsMiddlewareLeaveList
-    set results {}
-    dict for {ns items} [expr {$type eq "enter" ? $NsMiddlewareEnterList : $NsMiddlewareLeaveList}] {
-      if {![ns_match $ns $path]} continue
-      foreach it $items {
-        lassign $it md_method code
-        if {$md_method eq "any" || [string equal -nocase $md_method $method]} {
-          lappend results $code
-        }
-      }
-    }
-    return $results
-  }
-
-    #@param path ns path
-    #@param order enter or leave
-    #@action {method {code_type lambda,proc}}
-  proc register_ns_middleware {path order action} {
-    variable NsMiddlewareEnterList
-    variable NsMiddlewareLeaveList
-
-    switch $order {
-      enter {
-        set ns_list [dicts get $NsMiddlewareEnterList $path {}]
-        lappend ns_list $action
-        dict set NsMiddlewareEnterList $path $ns_list
-      }
-      leave {
-        set ns_list [dicts get $NsMiddlewareLeaveList $path {}]
-        lappend ns_list $action
-        dict set NsMiddlewareLeaveList $path $ns_list
-      }
-      default {
-        return -code error "unkwnon middleware order $order"
-      }
-    }
-  }
-
-    #@param path
-    #@action {code_type lambda,proc code {}}
-  proc register_ns_recover_interceptor {path action} {
-    variable NsRecoverInterceptorList
-    set l [dicts get $NsRecoverInterceptorList $path {}]
-    lappend l $action
-    dict set NsRecoverInterceptorList $path $l
-  }
-
-    #@status http status code
-    #@action {code_type lambda,proc code {}}
-  proc register_ns_status_code_interceptor {path status action} {
-    variable NsStatusCodeInterceptorList
-    set l [dicts get $NsStatusCodeInterceptorList $path {}]
-    lappend l [list $status $action]
-    dict set NsStatusCodeInterceptorList $path $l
-  }
-
-    # Extract route regexp and path variables
-    #
-    # @param route_path
-    # @return {<route regexp> <listkeyval variables>}
-  proc extract_route_and_variables {route_path} {
-
-    set variables {}
-
-    set parts [split $route_path /]
-    set n [llength $parts]
-    set route ""
-
-    for {set i 0} {$i < $n} {incr i} {
-
-      set part [lindex $parts $i]
-
-      if {$part == ""} {
-        continue
-      }
-
-	    # if path starts with : is path var
-      if {[string match :* $part]} {
-
-		# find path var and regex
-		#regexp -nocase {:([a-zA-Z_]*\(?/?)(\(.+\))?} $part -> param re
-		# find by ^:(<var name>)(<pattern>)?
-        regexp -nocase {:([a-zA-Z_][\w\-]*)(\(.+\))?} $part -> param re
-		#puts "::> param=$param, re=$re"
-
-		# empty regex
-        if {$re == ""} {
-		    # all except /
-          set re {[^/]+}
-        } else {
-		    # remove ()
-          set re [string map {( "" ) ""} $re]
-		    #set re [regsub {\(} $re ""]
-		    #set re [regsub {\)} $re ""]
-        }
-
-        set route "$route/($re)"
-
-        lappend variables $param $re
-      } elseif {$part eq "*" && $i == $n - 1} {
-		# the rest of the path
-        set route "${route}(?:/(.*))?"
-        lappend variables * .*
-      } else {
-		# no path var: the text as it is
-        set route "$route/[regsub -all {[][\\.^$*+?(){}|]} $part {\\&}]"
-      }
-    }
-
-    if {$route == ""} {
-      set route ^/$
-    } elseif {[lindex $variables end-1] eq "*"} {
-      set route "^${route}$"
-    } else {
-      set route "^${route}/?$"
-    }
-
-	#puts "::> $cfg_route $route $variables"
-
-    return [list $route $variables]
-  }
-
-  proc prepare_route {cfg_route {last_path ""}} {
-
-    variable log
-
-    set routes {}
-
-    set path [dict get $cfg_route path]
-    set route [Route new]
-
-    $route props \
-	    routes [dicts get $cfg_route routes {}] \
-	    roles [dicts get $cfg_route roles {}] \
-	    methods [dicts get $cfg_route methods {}] \
-	    handler [dicts get $cfg_route handler {}] \
-	    handler_type [dicts get $cfg_route handler_type {}] \
-	    enter [dicts get $cfg_route enter {}] \
-	    leave [dicts get $cfg_route leave {}] \
-	    websocket [dicts get $cfg_route websocket false] \
-	    controller [dicts get $cfg_route controller {}] \
-	    action [dicts get $cfg_route action {}] \
-	    path $path
-
-    set route_path $last_path$path
-
-	#${log}::debug "route = $route_path"
-
-    if {[$route has_subroutes]} {
-
-      if {[$route present handler]} {
-        lassign [extract_route_and_variables $route_path] re_path variables
-        $route props path $route_path repath $re_path variables $variables
-        lappend routes $route
-      }
-
-      set enter [$route prop enter]
-      set leave [$route prop leave]
-      set roles [$route prop roles]
-
-      foreach subroute_cfg [$route prop routes] {
-		#set path [$subroute prop path]
-
-		# merge with base route
-        set enter_all [list {*}$enter {*}[dicts get $subroute_cfg enter {}]]
-        set leave_all [list {*}$leave {*}[dicts get $subroute_cfg leave {}]]
-        set roles_all [list {*}$roles {*}[dicts get $subroute_cfg roles {}]]
-
-        set subroute [Route new]
-        $subroute props \
-		    routes [dicts get $subroute_cfg routes {}] \
-		    roles $roles_all \
-		    methods [dicts get $subroute_cfg methods {}] \
-		    handler [dicts get $subroute_cfg handler {}] \
-		    handler_type [dicts get $subroute_cfg handler_type {}] \
-		    enter $enter_all \
-		    leave $leave_all \
-		    websocket [dicts get $subroute_cfg websocket false] \
-		    controller [dicts get $subroute_cfg controller {}] \
-		    action [dicts get $subroute_cfg action {}] \
-		    path [dict get $subroute_cfg path]
-
-        set rds [prepare_route [$subroute to_dict] $route_path]
-
-        foreach r $rds {
-          lappend routes $r
-        }
-      }
-
-    } else {
-
-      set result [extract_route_and_variables $route_path]
-      lassign $result rePath variables
-	    #set rePath [lindex $result 0]
-	    #set variables [lindex $result 1]
-
-      $route prop path $route_path
-      $route prop repath $rePath
-      $route prop variables $variables
-      lappend routes $route
-    }
-
-    return $routes
-  }
-
-  proc build_config_routes {items} {
-
-    variable routes
-
-	#set items [::trails::configs::get web routes]
-
-    set n [llength $items]
-    set all_routes {}
-
-    foreach route $items {
-      set path [dict get $route path]
-      set results [prepare_route $route]
-      foreach r $results {
-        lappend all_routes $r
-      }
-    }
-
-    set routes [list {*}$routes {*}$all_routes]
-  }
-
-  proc build_scaffold_routes {scaffold_routes} {
-    variable routes
-
-    set all_routes {}
-
-    foreach scaffold_route $scaffold_routes {
-      set scaffold_path [dict get $scaffold_route path]
-      set skip false
-
-      foreach route $routes {
-		# already configured
-        if {[$route prop path] == $scaffold_path} {
-		    #puts "::> skip route $scaffold_path"
-          set skip true
-          break
-        }
-      }
-
-      if {!$skip} {
-		#puts "::> prepare route $scaffold_path"
-        set results [prepare_route $scaffold_route]
-		#puts "::> routes for $scaffold_path: [llength $results]"
-        foreach r $results {
-          lappend all_routes $r
-        }
-      }
-
-    }
-
-    set routes [list {*}$routes {*}$all_routes]
+    variable Routes {}
+    variable Root {s {} p {} w {} r {}}
+    variable NsEnter {}
+    variable NsLeave {}
+    variable NsRecover {}
+    variable NsStatus {}
+    variable Statuses {}
   }
 
   proc get_routes {} {
-    variable routes
-    return $routes
+    variable Routes
+    return $Routes
   }
 
-  proc set_routes {r} {
-    variable routes
-    set routes $r
-  }
+  # ---- registering
 
-    # add ns middlewares on route
-    # @param path the path of the request, not of the route: a namespace
-    #   holds whatever the route that answers (/:page answers /admin too)
-    # @param route Route
-  proc configure_route_middlewares {method path route} {
-    $route propmerge enter [find_ns_middlewares enter $path $method]
-    $route propmerge leave [find_ns_middlewares leave $path $method]
-  }
-
-  proc configure_route_recovers {path route} {
-    set results [find_recovers $path]
-    $route propmerge recovers $results
-  }
-
-  proc configure_route_interceptors {path route} {
-    set results [find_interceptors $path "*"]
-    $route propmerge interceptors $results
-  }
-
-  proc find_interceptors {rpath status_code} {
-    variable NsStatusCodeInterceptorList
-    set results {}
-    dict for {path codes} $NsStatusCodeInterceptorList {
-      if {[ns_match $path $rpath]} {
-        foreach it $codes {
-          lassign $it status code
-          if {$status == $status_code || $status_code == "*"} {
-            set items {}
-            if {[dict exists $results $status]} {
-              set items [dict get $results $status]
-            }
-            lappend items $code
-            dict set results $status $items
+  # The parts of the path of a route
+  # @return list of {s SEGMENT} (lower case), {p NAME PATTERN}, {w}
+  proc route_parts {path} {
+    set parts {}
+    set segs [split $path /]
+    set n [llength $segs]
+    for {set i 0} {$i < $n} {incr i} {
+      set seg [lindex $segs $i]
+      if {$seg eq ""} continue
+      if {[string index $seg 0] eq ":"} {
+        if {![regexp {^:([A-Za-z_][\w-]*)(?:\((.*)\))?$} $seg -> name re]} {
+          return -code error "bad parameter \"$seg\" in route $path: :name or :name(regexp)"
+        }
+        set pattern ""
+        if {$re ne ""} {
+          set pattern "^(?:$re)\$"
+          if {[catch {regexp -nocase $pattern ""} e]} {
+            return -code error "bad regular expression of \"$seg\" in route $path: $e"
           }
+        }
+        lappend parts [list p $name $pattern]
+      } elseif {$seg eq "*" && $i == $n - 1} {
+        lappend parts [list w]
+      } else {
+        lappend parts [list s [string tolower $seg]]
+      }
+    }
+    return $parts
+  }
+
+  # node with route id below it, along parts from i
+  proc Insert {node parts i id} {
+    if {$i == [llength $parts]} {
+      dict lappend node r $id
+      return $node
+    }
+    set part [lindex $parts $i]
+    switch -- [lindex $part 0] {
+      s {
+        set seg [lindex $part 1]
+        set child [dict getdef [dict get $node s] $seg {s {} p {} w {} r {}}]
+        dict set node s $seg [Insert $child $parts [expr {$i + 1}] $id]
+      }
+      p {
+        lassign $part - name pattern
+        set p [dict get $node p]
+        set k -1
+        for {set j 0} {$j < [llength $p]} {incr j 3} {
+          if {[lindex $p $j] eq $name && [lindex $p $j+1] eq $pattern} {
+            set k [expr {$j + 2}]
+            break
+          }
+        }
+        if {$k < 0} {
+          lappend p $name $pattern {s {} p {} w {} r {}}
+          set k [expr {[llength $p] - 1}]
+        }
+        lset p $k [Insert [lindex $p $k] $parts [expr {$i + 1}] $id]
+        dict set node p $p
+      }
+      w {
+        dict lappend node w $id
+      }
+    }
+    return $node
+  }
+
+  # Register a route
+  # @param methods list in any case; any (or empty) for all
+  # @param cmd command prefix of the action
+  # @param enter, leave command prefixes of the route's middlewares
+  # @param handler as given, for print
+  proc register_route {methods path cmd enter leave {ws 0} {handler ""}} {
+    variable Routes
+    variable Root
+    set ms {}
+    foreach m $methods {
+      set m [string toupper $m]
+      if {$m in {ANY *}} { set ms {}; break }
+      lappend ms $m
+    }
+    set parts [route_parts $path]
+    set id [llength $Routes]
+    lappend Routes [Route new id $id path $path methods $ms handler $handler cmd $cmd \
+                      enter $enter leave $leave ws $ws]
+    set Root [Insert $Root $parts 0 $id]
+    return $id
+  }
+
+  # @param order enter or leave
+  # @param method a method, or any
+  proc register_ns_middleware {path order method cmd} {
+    variable NsEnter
+    variable NsLeave
+    set item [list [path_segments $path] [string toupper $method] $cmd]
+    switch -- $order {
+      enter { lappend NsEnter $item }
+      leave { lappend NsLeave $item }
+      default { return -code error "unknown middleware order $order" }
+    }
+  }
+
+  proc register_ns_recover_interceptor {path cmd} {
+    variable NsRecover
+    lappend NsRecover [list [path_segments $path] $cmd]
+  }
+
+  proc register_ns_status_code_interceptor {path status cmd} {
+    variable NsStatus
+    variable Statuses
+    lappend NsStatus [list [path_segments $path] $status $cmd]
+    dict set Statuses $status 1
+  }
+
+  # ---- matching
+
+  # the segments of a path that are not empty
+  tjit::proc path_segments {path} {
+    lsearch -all -inline -not -exact [split $path /] {}
+  }
+
+  # Does a namespace (its segments) hold a path (its segments)? /api holds
+  # /api and all below it, * everything, :id any one segment
+  tjit::proc segs_match {nsegs psegs} int {
+    set n [llength $psegs]
+    set i 0
+    foreach part $nsegs {
+      if {$part eq "*"} { return 1 }
+      if {$i >= $n} { return 0 }
+      if {[string index $part 0] ne ":" && ![string equal -nocase $part [lindex $psegs $i]]} {
+        return 0
+      }
+      incr i
+    }
+    return 1
+  }
+
+  proc ns_match {ns path} {
+    segs_match [path_segments $ns] [path_segments $path]
+  }
+
+  # The middlewares of the namespaces that hold a path
+  # @param type enter or leave
+  # @param psegs the segments of the path
+  # @param method in upper case
+  # @return list of command prefixes
+  tjit::proc find_ns_middlewares {type psegs method} {
+    variable NsEnter
+    variable NsLeave
+    set out {}
+    foreach it [expr {$type eq "enter" ? $NsEnter : $NsLeave}] {
+      lassign $it nsegs m cmd
+      if {($m eq "ANY" || $m eq $method) && [segs_match $nsegs $psegs]} {
+        lappend out $cmd
+      }
+    }
+    return $out
+  }
+
+  # Is there an enter middleware of a namespace for exactly this method?
+  tjit::proc has_ns_middleware {psegs method} int {
+    variable NsEnter
+    foreach it $NsEnter {
+      lassign $it nsegs m
+      if {$m eq $method && [segs_match $nsegs $psegs]} { return 1 }
+    }
+    return 0
+  }
+
+  tjit::proc find_recovers {psegs} {
+    variable NsRecover
+    set out {}
+    foreach it $NsRecover {
+      lassign $it nsegs cmd
+      if {[segs_match $nsegs $psegs]} { lappend out $cmd }
+    }
+    return $out
+  }
+
+  tjit::proc has_interceptors {status} {
+    variable Statuses
+    dict exists $Statuses $status
+  }
+
+  # the interceptors of a status for a path (or of every status, with *)
+  tjit::proc find_interceptors {psegs status} {
+    variable NsStatus
+    set out {}
+    foreach it $NsStatus {
+      lassign $it nsegs st cmd
+      if {($st == $status || $status eq "*") && [segs_match $nsegs $psegs]} {
+        lappend out $cmd
+      }
+    }
+    return $out
+  }
+
+  # The routes that match a path, whatever the method
+  # @return flat list: id params id params ...
+  tjit::proc Walk {path} {
+    variable Root
+    set segs [lrange [split $path /] 1 end]
+    set trail 0
+    if {[llength $segs] && [lindex $segs end] eq ""} {
+      set segs [lrange $segs 0 end-1]
+      set trail 1
+    }
+    set n [llength $segs]
+    set out {}
+    # depth first: {node index params}
+    set stack [list [list $Root 0 {}]]
+    while {[llength $stack]} {
+      lassign [lindex $stack end] node i params
+      set stack [lrange $stack 0 end-1]
+      set wild [dict get $node w]
+      if {[llength $wild]} {
+        set rest [join [lrange $segs $i end] /]
+        if {$trail && $i < $n} { append rest / }
+        set wp $params
+        dict set wp * [string map {%2F /} $rest]
+        foreach id $wild { lappend out $id $wp }
+      }
+      if {$i == $n} {
+        foreach id [dict get $node r] { lappend out $id $params }
+        continue
+      }
+      set seg [lindex $segs $i]
+      set next [expr {$i + 1}]
+      set static [dict get $node s]
+      set key [string tolower $seg]
+      if {[dict exists $static $key]} {
+        lappend stack [list [dict get $static $key] $next $params]
+      }
+      foreach {name pattern child} [dict get $node p] {
+        if {$pattern eq "" ? $seg ne "" : [regexp -nocase $pattern $seg]} {
+          set pp $params
+          # a slash that came encoded (see split_target)
+          dict set pp $name [string map {%2F /} $seg]
+          lappend stack [list $child $next $pp]
         }
       }
     }
-    return $results
-  }
-
-  proc find_recovers {rpath} {
-    variable NsRecoverInterceptorList
-    set results {}
-    dict for {path codes} $NsRecoverInterceptorList {
-      if {[ns_match $path $rpath]} {
-        lappend results {*}$codes
-      }
-    }
-    return $results
+    return $out
   }
 
   # Find the route of a method and path
-  #
-  # The route whose path is the same wins, else the first that matches.
-  # @return a copy of the route, with its params and middlewares, or an
-  #   empty string. The caller destroys it
-  proc route_match {method path} {
-
-    variable routes
-
+  # @param method in upper case
+  # @return {} or a dict {route ROUTE params PARAMS}
+  tjit::proc route_match {method path} {
+    variable Routes
+    set best -1
+    set exact 0
     set found {}
-
-    foreach route $routes {
-      if {![$route has_method $method]} continue
-      set values [regexp -nocase -inline [$route prop repath] $path]
-      if {[llength $values] == 0} continue
-
-      set exact [expr {[$route prop path] eq $path}]
-      if {$found eq "" || $exact} {
-        set found $route
-        set found_values $values
+    foreach {id params} [Walk $path] {
+      set r [Route from [lindex $Routes $id]]
+      set ms [dict get $r methods]
+      if {[llength $ms] && $method ni $ms} continue
+      set e [expr {[dict get $r path] eq $path}]
+      if {$best < 0 || ($e && !$exact) || ($e == $exact && $id < $best)} {
+        set best $id
+        set exact $e
+        set found $params
       }
-      if {$exact} break
     }
-
-    if {$found eq ""} {
-      return {}
-    }
-
-    set params {}
-    foreach {name _} [$found prop variables] value [lrange $found_values 1 end] {
-      # a slash that came encoded (see split_target)
-      dict set params $name [string map {%2F /} $value]
-    }
-
-    set ret [$found clone]
-    $ret prop params $params
-
-    configure_route_middlewares $method $path $ret
-    configure_route_recovers $path $ret
-    configure_route_interceptors $path $ret
-
-    return $ret
+    if {$best < 0} { return {} }
+    list route [lindex $Routes $best] params $found
   }
 
   # The methods of the routes that match a path
-  proc find_methods {path} {
-    variable routes
-    set methods {}
-    foreach route $routes {
-      if {[regexp -nocase [$route prop repath] $path]} {
-        lappend methods {*}[split [string toupper [$route prop methods]] ,]
-      }
+  tjit::proc find_methods {path} {
+    variable Routes
+    set out {}
+    foreach {id -} [Walk $path] {
+      set r [Route from [lindex $Routes $id]]
+      lappend out {*}[dict get $r methods]
     }
-    lsort -unique $methods
+    lsort -unique $out
   }
 
+  # What answers a method and path, for tfast route match
+  # @return {} or a dict {path methods handler params websocket enter
+  #   leave recovers interceptors}
+  proc route_info {method path} {
+    set method [string toupper $method]
+    set m [route_match $method $path]
+    if {$m eq ""} { return {} }
+    set r [dict get $m route]
+    set psegs [path_segments $path]
+    set statuses {}
+    foreach it $::tfast::router::NsStatus {
+      lassign $it nsegs st cmd
+      if {[segs_match $nsegs $psegs]} { dict lappend statuses $st $cmd }
+    }
+    dict create path [dict get $r path] methods [dict get $r methods] \
+      handler [dict get $r handler] params [dict get $m params] websocket [dict get $r ws] \
+      enter [list {*}[dict get $r enter] {*}[find_ns_middlewares enter $psegs $method]] \
+      leave [list {*}[dict get $r leave] {*}[find_ns_middlewares leave $psegs $method]] \
+      recovers [find_recovers $psegs] interceptors $statuses
+  }
+
+  # ---- print
+
   proc print_routes {} {
-    variable routes
+    variable Routes
     puts "::> Routes"
     puts "::>"
-
-    if {[llength $routes] == 0} {
+    if {[llength $Routes] == 0} {
       puts "::> 0 routes"
     }
-
-    foreach route $routes {
-      set method [string toupper [$route prop methods]]
-      if {$method == ""} {
-        set method ANY
-      }
-      puts "::> $method [$route prop path] -> [$route prop repath] [$route prop handler]"
+    foreach r $Routes {
+      set ms [join [dict get $r methods] ,]
+      if {$ms eq ""} { set ms ANY }
+      puts "::> $ms [dict get $r path] -> [dict get $r handler]"
     }
     puts "::>"
   }
 
   proc print_interceptors {} {
-    variable NsStatusCodeInterceptorList
-    variable NsRecoverInterceptorList
-
+    variable NsStatus
+    variable NsRecover
     puts "::> Interceptors"
     puts "::>"
-
-    if {[llength $NsStatusCodeInterceptorList] == 0 && [llength $NsRecoverInterceptorList] == 0} {
+    if {[llength $NsStatus] == 0 && [llength $NsRecover] == 0} {
       puts "::> 0 interceptors"
     }
-
-    dict for {path values} $NsStatusCodeInterceptorList {
-      foreach keyval $values {
-        foreach {status code} $keyval {}
-        puts "::> $status $path -> $code"
-      }
+    foreach it $NsStatus {
+      lassign $it nsegs st cmd
+      puts "::> $st /[join $nsegs /] -> $cmd"
     }
-
-    dict for {path values} $NsRecoverInterceptorList {
-      foreach code $values {
-        puts "::> recover $path -> $code"
-      }
+    foreach it $NsRecover {
+      lassign $it nsegs cmd
+      puts "::> recover /[join $nsegs /] -> $cmd"
     }
-
     puts "::> "
   }
 
   proc print_middlewares {} {
-    variable NsMiddlewareLeaveList
-    variable NsMiddlewareEnterList
-
+    variable NsEnter
+    variable NsLeave
     puts "::> Middlewares"
     puts "::>"
-
-    if {[llength $NsMiddlewareLeaveList] == 0 && [llength $NsMiddlewareEnterList] == 0} {
+    if {[llength $NsEnter] == 0 && [llength $NsLeave] == 0} {
       puts "::> 0 middlewares"
     }
-
-    dict for {path values} $NsMiddlewareEnterList {
-      foreach it $values {
-        foreach {method code} $it {}
-        puts "::> $method $path enter $code"
-      }
-    }
-
-    dict for {path values} $NsMiddlewareLeaveList {
-      foreach it $values {
-        foreach {method code} $it {}
-        puts "::> $method $path leave $code"
+    foreach type {enter leave} list [list $NsEnter $NsLeave] {
+      foreach it $list {
+        lassign $it nsegs m cmd
+        puts "::> $m /[join $nsegs /] $type $cmd"
       }
     }
   }

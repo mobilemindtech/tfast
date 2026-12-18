@@ -36,11 +36,16 @@ namespace eval ::tfast::http {
   }
 
   # Parse a query string or a urlencoded form
+  # @param max the most fields (0: no limit); more is a 413
   # @return dict, the last value wins
-  proc parse_query {s} {
+  proc parse_query {s {max 0}} {
     set d [dict create]
+    set n 0
     foreach kv [split $s &] {
       if {$kv eq ""} continue
+      if {$max > 0 && [incr n] > $max} {
+        status_error 413 "more than $max fields"
+      }
       set i [string first = $kv]
       if {$i < 0} {
         dict set d [urldecode $kv 1] ""
@@ -183,6 +188,9 @@ namespace eval ::tfast::http {
       }
       dict set part data [string range $data $ds $p-1]
       lappend parts $part
+      if {[llength $parts] > $::tfast::http::MAXFIELDS} {
+        status_error 413 "more than $::tfast::http::MAXFIELDS parts"
+      }
       incr p 2
     }
     return $parts

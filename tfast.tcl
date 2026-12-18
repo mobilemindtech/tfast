@@ -2,7 +2,6 @@ package provide tfast 1.0
 
 package require Tcl 9
 package require logger
-package require tools
 package require logger::utils
 
 namespace eval ::tfast {
@@ -14,7 +13,6 @@ source [file join $::tfast::dir http codes.tcl]
 source [file join $::tfast::dir http http_util.tcl]
 source [file join $::tfast::dir http request.tcl]
 source [file join $::tfast::dir http response.tcl]
-source [file join $::tfast::dir router route.tcl]
 source [file join $::tfast::dir router router.tcl]
 source [file join $::tfast::dir http http_handler.tcl]
 source [file join $::tfast::dir http middleware.tcl]
@@ -22,18 +20,19 @@ source [file join $::tfast::dir http server.tcl]
 
 # http://www.tcl.tk/man/tcl/TclCmd/prefix.htm
 
-namespace import ::tfast::http::*
-namespace import ::tools::dicts::*
-namespace import ::tools::lists::*
-namespace import ::tfast::router::*
-
 namespace eval ::tfast {
+
+  namespace import ::tfast::http::*
+  namespace import ::tfast::router::*
 
   logger::utils::applyAppender -appender colorConsole
 
   namespace export \
   tfast \
   render \
+  redirect \
+  req \
+  resp \
   ws_send \
   ws_close
 
@@ -136,14 +135,31 @@ namespace eval ::tfast {
     dict create code_type lambda handler [list $params $body] nargs $nargs
   }
 
-  # Describe a handler that must receive n args
-  # @return {code_type code}
+  # The command prefix that calls a handler (described by get_code_info)
+  proc handler_cmd {info} {
+    if {[dict get $info code_type] eq "proc"} {
+      return [list [dict get $info handler]]
+    }
+    list apply [dict get $info handler]
+  }
+
+  # The command prefix of a handler that must receive n args
   proc get_handler {code n what} {
     set info [get_code_info $code]
     if {[dict get $info nargs] != $n} {
       return -code error "invalid $what, expected $n args: $code"
     }
-    dicts list $info code_type handler
+    handler_cmd $info
+  }
+
+  # Is it a middleware of middleware.tcl, a dict {enter H ?leave H?
+  # ?recover H?}, rather than a handler?
+  proc is_spec {code} {
+    if {[llength $code] < 2 || [llength $code] % 2 || [llength $code] > 6} { return 0 }
+    foreach {k v} $code {
+      if {$k ni {enter leave recover}} { return 0 }
+    }
+    return 1
   }
 
   proc cmd_route {method args} {
@@ -159,8 +175,8 @@ namespace eval ::tfast {
     puts {    tfast get /path {req { render -text "hello"}}}
     puts {    tfast head * {req { render }}}
     puts {    tfast options * {req { render }}}
-    puts {    tfast post /path {req { render -text [$req body]}}}
-    puts {    tfast put /path {req { render -text [$req body]}}}
+    puts {    tfast post /path {req { render -text [req body $req]}}}
+    puts {    tfast put /path {req { render -text [req body $req]}}}
     puts {    tfast delete /path {req { render }}}
     puts {    tfast patch /path {req { render -text "hello"}}}
     puts {    tfast * /path {req { render -text "hello"}}}
@@ -192,9 +208,11 @@ namespace eval ::tfast {
     puts ""
     puts {    tfast websocket /ws {event sock data { if {$event == "text"} { ws_send $sock $data } }}}
     puts ""
+    puts "use: middlewares for a namespace (see ::tfast::middleware)"
+    puts {    tfast use /api [cors] [security_headers] [bearer_auth check my_check]}
     puts "cleanup: cleanup routes"
     puts {    tfast cleanup}
-    puts "route <method> <path>: Search by route and return a Route object or empty string"
+    puts "route match <method> <path>: what answers, a dict (path, params, enter, leave...), or an empty string"
     puts {  tfast route match get /path }
     puts "print -routes -interceptors -middlewares -all: print router configs"
     puts {  tfast print -all}
@@ -219,7 +237,7 @@ namespace eval ::tfast {
         }
       }
     }
-    puts "serve ?-host localhost? ?-port 3000? ?-workers 1? ?-app FILE? ?-log FILE|-? ?-maxconn n? ?-maxperip n? ?-maxbody bytes? ?-grace ms? ?-console 0|1?: start the server"
+    puts "serve ?-host localhost? ?-port 3000? ?-workers 1? ?-app FILE? ?-log FILE|-? ?-maxconn n? ?-maxperip n? ?-maxbody bytes? ?-maxform bytes? ?-grace ms? ?-console 0|1?: start the server"
     puts "stop: stop the server"
     puts ""
   }
@@ -254,28 +272,19 @@ namespace eval ::tfast {
         lassign $args type method path
         switch $type {
           match {
-            route_match $method $path
+            route_info $method $path
           }
           default {
             return -code error "invalid option $type. use match <method> <path>"
           }
         }
       }
+      use {
+        use {*}$args
+      }
       register {
         foreach {it arg1 arg2} $args {
           switch $it {
-            routes {
-                # from router
-              build_config_routes $arg1
-            }
-            scaffold {
-              set instance $arg1
-                # from router
-              build_scaffold_routes [$instance get_routes]
-                # from http handler
-              add_controller $instance
-
-            }
             public {
               switch $arg1 {
                 extension {
@@ -313,7 +322,7 @@ namespace eval ::tfast {
               }
             }
             default {
-              return -code error "invalid option. use register <public|filter|scaffold> \[options\]"
+              return -code error "invalid option. use register <public|filter> \[options\]"
             }
           }
         }
@@ -360,6 +369,9 @@ namespace eval ::tfast {
           switch $type {
             enter - leave {
               add_middleware $rpath $type any $handler
+            }
+            use {
+              use $rpath $handler
             }
             recover {
               add_recover_interceptor $rpath $handler
@@ -462,7 +474,36 @@ namespace eval ::tfast {
   # @code {req {}} to enter, {req resp {}} to leave
   proc add_middleware {path type method code} {
     set n [expr {$type eq "enter" ? 1 : 2}]
-    register_ns_middleware $path $type [list $method [get_handler $code $n "$type middleware"]]
+    register_ns_middleware $path $type $method [get_handler $code $n "$type middleware"]
+  }
+
+  # Middlewares for a namespace: those of middleware.tcl, or handlers
+  # (one argument: enter; two: leave)
+  # tfast use PATH ?-method METHODS? MIDDLEWARE ...
+  proc use {path args} {
+    set methods any
+    if {[lindex $args 0] eq "-method"} {
+      set methods [get_methods [lindex $args 1]]
+      set args [lrange $args 2 end]
+    }
+    if {![llength $args]} {
+      return -code error "use: no middleware. use: tfast use PATH ?-method M? MIDDLEWARE ..."
+    }
+    foreach mw $args {
+      if {[is_spec $mw]} {
+        foreach mtd $methods {
+          if {[dict exists $mw enter]} { add_middleware $path enter $mtd [dict get $mw enter] }
+          if {[dict exists $mw leave]} { add_middleware $path leave $mtd [dict get $mw leave] }
+        }
+        if {[dict exists $mw recover]} { add_recover_interceptor $path [dict get $mw recover] }
+        continue
+      }
+      set n [dict get [get_code_info $mw] nargs]
+      if {$n ni {1 2}} { return -code error "use: a middleware has 1 (enter) or 2 (leave) args: $mw" }
+      foreach mtd $methods {
+        add_middleware $path [expr {$n == 1 ? "enter" : "leave"}] $mtd $mw
+      }
+    }
   }
 
   # @param path
@@ -478,51 +519,55 @@ namespace eval ::tfast {
     register_ns_status_code_interceptor $path $status [get_handler $code 2 "status interceptor"]
   }
 
+  # A route: its handlers are enter middlewares, the action (the last
+  # with one argument) and leave middlewares (two arguments); middlewares
+  # of middleware.tcl can come among them
   proc add_route {method path args} {
-
-    set codes [lists map $args {it {::tfast::get_code_info $it}}]
-    set enter_list [lists filter $codes {it {expr {[dict get $it nargs] == 1}}}]
-    set handler [lists last $enter_list]
-    set enter_list [lists butlast $enter_list]
-    set leave_list [lists filter $codes {it {expr {[dict get $it nargs] == 2}}}]
-
-    if {$handler == ""} {
+    set items {}
+    foreach code $args {
+      if {[is_spec $code]} {
+        if {[dict exists $code recover]} { return -code error "a route takes no recover middleware: $code" }
+        if {[dict exists $code enter]} { lappend items enter [get_handler [dict get $code enter] 1 "enter middleware"] }
+        if {[dict exists $code leave]} { lappend items leave [get_handler [dict get $code leave] 2 "leave middleware"] }
+        continue
+      }
+      set info [get_code_info $code]
+      switch -- [dict get $info nargs] {
+        1 { lappend items one [handler_cmd $info] }
+        2 { lappend items leave [handler_cmd $info] }
+        default { return -code error "invalid route handler: $code" }
+      }
+    }
+    set last -1
+    set i 0
+    foreach {type cmd} $items {
+      if {$type eq "one"} { set last $i }
+      incr i
+    }
+    if {$last < 0} {
       return -code error "invalid action"
     }
-
-    set actions {}
-
-    foreach it $enter_list {
-      lappend actions [dict create \
-         code_type [dict get $it code_type] \
-         handler [dict get $it handler] \
-         action_type enter]
+    set enter {}
+    set leave {}
+    set i 0
+    foreach {type cmd} $items {
+      if {$i == $last} {
+        set action $cmd
+      } elseif {$type eq "leave"} {
+        lappend leave $cmd
+      } else {
+        lappend enter $cmd
+      }
+      incr i
     }
-
-    lappend actions [dict create \
-           code_type [dict get $handler code_type] \
-           handler [dict get $handler handler] \
-           action_type action]
-
-    foreach it $leave_list {
-      lappend actions [dict create \
-         code_type [dict get $it code_type] \
-         handler [dict get $it handler] \
-         action_type leave]
-    }
-
-    register_route $method $path $actions
+    register_route $method $path $action $enter $leave 0 [lindex $args end]
   }
 
   # Register a websocket
   # @param handler {event sock data {}}. event is open (data is a dict with
   #   path, params, query, headers and remote), text, binary or close
   proc add_websocket {path handler} {
-    lassign [get_handler $handler 3 "websocket handler"] code_type code
-    register_route get $path [list [dict create \
-                                      code_type $code_type \
-                                      handler $code \
-                                      action_type action]] true
+    register_route get $path [get_handler $handler 3 "websocket handler"] {} {} 1 $handler
   }
 
   # Send a message to a websocket
@@ -558,6 +603,10 @@ namespace eval ::tfast {
   }
 
   proc render {args} {
-    Response new {*}$args
+    ::tfast::http::render {*}$args
+  }
+
+  proc redirect {url {status 302}} {
+    ::tfast::http::redirect $url $status
   }
 }
