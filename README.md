@@ -411,7 +411,7 @@ tclsh9.0 tests/all.tcl             # all
 tclsh9.0 tests/all.tcl server      # one suite: server, tfast, http.router
 ```
 
-CI (`.github/workflows/tests.yml`) builds Tcl 9.0 from source (9.1 waits for tjit),
+CI (`.github/workflows/tests.yml`) builds Tcl 9.0 and 9.1 from source,
 tjit at the commit of `tclp.yaml`, and runs them with tcllib 2.0.
 
 ## License

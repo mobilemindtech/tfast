@@ -9,4 +9,4 @@ requirements:
     - sha1
     - json
 dependencies:
-  - https://github.com/mobilemindtech/tjit.git#597ce109462f7f3964db4c733119788e34dc657d
+  - https://github.com/mobilemindtech/tjit.git#702d2b5517560916d70e012f3284b7ae047da4e3

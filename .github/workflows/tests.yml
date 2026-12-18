@@ -17,9 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 9.1.0 is out until tjit builds for it: its tools/gen_rt_tcl.tcl
-        # finds no prototype for Tcl_GetString (a macro in 9.1's tclDecls.h)
-        tcl: ['9.0.4']
+        tcl: ['9.0.4', '9.1.0']
     env:
       TCL_PREFIX: ${{ github.workspace }}/../tcl-${{ matrix.tcl }}
       TJIT_DIR: ${{ github.workspace }}/../tjit
