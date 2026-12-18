@@ -271,15 +271,18 @@ namespace eval ::tfast::middleware {
   # ---- security_headers
 
   # security_headers ?frame DENY|SAMEORIGIN|""? ?referrer POLICY? ?hsts SECONDS?
-  #   ?csp POLICY? ?coop POLICY?
+  #   ?csp POLICY? ?coop POLICY? ?nosniff BOOL?
   #
   # Headers that browsers obey, on every answer that does not set them.
   # hsts (0, off by default) only behind TLS
   proc security_headers {args} {
     set o [Options security_headers $args {
       frame DENY referrer strict-origin-when-cross-origin hsts 0 csp {} coop same-origin
+      nosniff 1
     }]
     set h {}
+    # the browser keeps to the Content-Type: an upload is not run as HTML
+    if {[string is true -strict [dict get $o nosniff]]} { lappend h X-Content-Type-Options nosniff }
     if {[dict get $o frame] ne ""} { lappend h X-Frame-Options [dict get $o frame] }
     if {[dict get $o referrer] ne ""} { lappend h Referrer-Policy [dict get $o referrer] }
     if {[dict get $o hsts] > 0} { lappend h Strict-Transport-Security "max-age=[dict get $o hsts]; includeSubDomains" }

@@ -363,8 +363,8 @@ test test-security-headers {set unless the application did} -setup {setup} -body
   tfast get /b {req {render -text b -headers {X-Frame-Options SAMEORIGIN}}}
   set a [answer GET /a]
   list [hdr $a X-Frame-Options] [hdr $a Referrer-Policy] [hdr $a Strict-Transport-Security] \
-    [hdr $a Content-Security-Policy] [hdr [answer GET /b] X-Frame-Options]
-} -result {DENY strict-origin-when-cross-origin {max-age=31536000; includeSubDomains} {default-src 'self'} SAMEORIGIN}
+    [hdr $a Content-Security-Policy] [hdr [answer GET /b] X-Frame-Options] [hdr $a X-Content-Type-Options]
+} -result {DENY strict-origin-when-cross-origin {max-age=31536000; includeSubDomains} {default-src 'self'} SAMEORIGIN nosniff}
 
 test test-request-id {kept when plain, else a new one} -setup {setup} -body {
   tfast use * [request_id]

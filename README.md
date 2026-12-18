@@ -227,7 +227,7 @@ tfast post /api/items [json_body required 1] {req {
 | `form_body ?max BYTES?` | a urlencoded or multipart form into `req form` and `req files` |
 | `basic_auth ?users {USER PASSWORD ...}? ?check CMD? ?realm R?` | 401 without valid Basic credentials; `CMD user password` returns true to accept. The user goes to ctx `user` |
 | `bearer_auth ?tokens {TOKEN USER ...}? ?check CMD? ?realm R?` | 401 without a valid bearer token; `CMD token` returns its user, or empty. ctx `user` and `token` |
-| `security_headers ?frame F? ?referrer P? ?hsts S? ?csp P? ?coop P?` | `X-Frame-Options DENY`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, and HSTS and CSP if given, unless the answer sets them |
+| `security_headers ?frame F? ?referrer P? ?hsts S? ?csp P? ?coop P? ?nosniff B?` | `X-Frame-Options DENY`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `X-Content-Type-Options: nosniff`, and HSTS and CSP if given, unless the answer sets them |
 | `request_id ?header NAME?` | the client's `X-Request-Id` if it is plain, else a new one: in ctx `request_id` and in the answer |
 | `body_limit MAX` | 413 above MAX bytes, for a route or a namespace |
 | `rate_limit ?limit N? ?per S? ?key CMD? ?name NAME?` | 429 with `Retry-After` above N requests per S seconds from one client, counted across workers. `CMD req` returns what is counted (behind a proxy, its header) |
