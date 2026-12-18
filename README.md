@@ -233,9 +233,45 @@ tfast post /api/items [json_body required 1] {req {
 | `rate_limit ?limit N? ?per S? ?key CMD? ?name NAME?` | 429 with `Retry-After` above N requests per S seconds from one client, counted across workers. `CMD req` returns what is counted (behind a proxy, its header) |
 | `origin_check ?origins LIST?` | 403 to cross-site POST, PUT, PATCH, DELETE and websocket upgrades (`Origin` not allowed, `Sec-Fetch-Site: cross-site`); by default the origin of the `Host` |
 | `etag` | a weak `ETag` for text answers with 200: the server answers 304 to `If-None-Match` |
+| `csrf ?secret S? ?bind CMD? ?exempt GLOBS? ?skip CMD? ?cookie C? ?field F? ?header H? ?secure B? ?samesite S?` | 403 to POST, PUT, PATCH and DELETE without the token of the site's pages (see below) |
 
 Passwords and tokens are compared in constant time. Send credentials only
 over TLS (a proxy in front).
+
+### CSRF
+
+`csrf` asks writes for a token that only the site's pages have: in the field
+`_csrf` of a form, or in the header `X-CSRF-Token` of a fetch. The token
+also goes in a cookie (`csrf`, HttpOnly, SameSite=Lax), signed with the
+secret: another site cannot send a token, nor set a cookie of its own (a
+subdomain can set cookies of the domain).
+
+```tcl
+tfast use * [csrf secret $::env(CSRF_SECRET) bind ::app::session_id exempt {/hooks/*}]
+
+tfast get /profile {req {
+  render -html "<form method=post action=/profile>[csrf_field $req]...</form>"
+}}
+```
+
+- `csrf_token $req` is the token, `csrf_field $req` the hidden input. The
+  cookie goes with the answer when the page asked for the token and the
+  request had no valid one: static files and APIs get no cookie.
+- `secret`: the same in every process of the site; by default a random one,
+  kept for the life of the process (shared by its workers).
+- `bind CMD`: `CMD req` returns the session the token is tied to; a token of
+  another session, or of before the login, is refused, and the next page
+  has a new one.
+- `exempt`: globs of paths without the check; `skip CMD`: `CMD req` true to
+  skip (an API with a bearer token, which browsers do not send by
+  themselves).
+- `csrf_new secret ?bind?` makes a token (for tests).
+- HMAC-SHA256 through OpenSSL's libcrypto (the FFI of tjit), about 30 µs a
+  check; without it, tcllib's sha256 (about 1 ms).
+
+`origin_check` and `csrf` go well together: `origin_check` stops what comes
+from other origins, `csrf` also what has no `Origin` and what comes from
+other subdomains.
 
 A middleware is a dict `{enter HANDLER ?leave HANDLER? ?recover HANDLER?}`:
 write your own the same way.

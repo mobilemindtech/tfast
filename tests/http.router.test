@@ -409,6 +409,54 @@ test test-origin-check-get {reads pass, websockets do not} -setup {setup} -body 
     [lindex [answer GET /a headers {origin https://app.example upgrade websocket}] 0]
 } -result {200 403 200}
 
+test test-csrf {the token of the page goes back with the form} -setup {setup} -body {
+  tfast use * [csrf secret s3cret]
+  tfast get /form {req {render -text [csrf_token $req]}}
+  tfast get /plain {req {render -text plain}}
+  tfast post /save {req {render -text "saved [req form $req name]"}}
+  set page [answer GET /form]
+  set t [lindex $page 2]
+  set cookie [lindex [split [hdr $page Set-Cookie] {;}] 0]
+  set form {content-type application/x-www-form-urlencoded}
+  list [regexp {^[0-9a-f]{32}\.[0-9a-f]{64}$} $t] [expr {$cookie eq "csrf=$t"}] \
+    [string match "*HttpOnly*SameSite=Lax*" [hdr $page Set-Cookie]] \
+    [hdr [answer GET /plain] Set-Cookie] \
+    [hdr [answer GET /form headers [list cookie $cookie]] Set-Cookie] \
+    [status-body [answer POST /save body "name=a&_csrf=$t" headers [dict merge $form [list cookie $cookie]]]] \
+    [lindex [answer POST /save body "name=a" headers [dict merge $form [list cookie $cookie]]] 0] \
+    [lindex [answer POST /save body "name=a&_csrf=$t" headers $form] 0] \
+    [lindex [answer POST /save headers [list cookie $cookie x-csrf-token $t]] 0] \
+    [lindex [answer POST /save headers [list cookie $cookie x-csrf-token x$t]] 0]
+} -result {1 1 1 {} {} {200 {saved a}} 403 403 200 403}
+
+test test-csrf-signed {a cookie of another secret or of another session is refused} -setup {setup} -body {
+  tfast use * [csrf secret s3cret bind {apply {req {req cookies $req sid ""}}}]
+  tfast post /save {req {render -text ok}}
+  set mine [csrf_new s3cret ana]
+  set forged [csrf_new other ana]
+  set before [csrf_new s3cret ""]
+  lmap {c t} [list "sid=ana; csrf=$mine" $mine "sid=ana; csrf=$forged" $forged "sid=ana; csrf=$before" $before] {
+    lindex [answer POST /save headers [list cookie $c x-csrf-token $t]] 0
+  }
+} -result {200 403 403}
+
+test test-csrf-exempt {exempt paths, skip, reads} -setup {setup} -body {
+  tfast use * [csrf exempt /hook/* skip {apply {req {expr {[req header $req authorization] ne ""}}}}]
+  tfast post /hook/pay {req {render -text ok}}
+  tfast post /api {req {render -text ok}}
+  tfast get /api {req {render -text ok}}
+  list [lindex [answer POST /hook/pay] 0] [lindex [answer POST /api headers {authorization {Bearer x}}] 0] \
+    [lindex [answer POST /api] 0] [lindex [answer GET /api] 0] [catch {csrf colour red}]
+} -result {200 200 403 200 1}
+
+test test-csrf-multipart {the field in a multipart form; the handler still reads its files} -setup {setup} -body {
+  tfast use * [csrf secret s]
+  tfast post /up {req {render -text [list [req form $req a] [lmap f [req files $req] {dict get $f filename}]]}}
+  set t [csrf_new s]
+  set m "--B\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n$t\r\n--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B\r\nContent-Disposition: form-data; name=\"up\"; filename=\"x.txt\"\r\n\r\ndata\r\n--B--\r\n"
+  status-body [answer POST /up body $m headers [list content-type {multipart/form-data; boundary=B} cookie csrf=$t]]
+} -result {200 {1 x.txt}}
+
 test test-etag {a weak tag for text answers with 200} -setup {setup} -body {
   tfast use * [etag]
   tfast get /a {req {render -text hello}}

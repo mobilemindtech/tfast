@@ -14,12 +14,14 @@
 #   body_limit        413 above a size, for a route or a namespace
 #   rate_limit        429 above a number of requests per period (per IP)
 #   origin_check      403 to cross-site writes and websockets (CSRF, CSWSH)
+#   csrf              403 to writes without the token of the site's forms
 #   etag              an ETag for text answers: 304 when the client has it
 
 namespace eval ::tfast::middleware {
 
   namespace export cors json_body form_body basic_auth bearer_auth \
-    security_headers request_id body_limit rate_limit origin_check etag
+    security_headers request_id body_limit rate_limit origin_check etag \
+    csrf csrf_token csrf_field csrf_new
 
   # an enter handler that calls cmd with the request and opts
   proc Enter {cmd opts} {
@@ -415,6 +417,176 @@ namespace eval ::tfast::middleware {
       return [Status 403]
     }
     return $req
+  }
+
+  # ---- csrf
+
+  # csrf ?secret S? ?bind CMD? ?exempt GLOBS? ?skip CMD? ?cookie NAME?
+  #   ?field NAME? ?header NAME? ?secure BOOL? ?samesite S?
+  #
+  # 403 to a POST, PUT, PATCH or DELETE without the token: in the field
+  # (default _csrf) of a form, or in the header (default X-CSRF-Token) of a
+  # fetch. The token is also in a cookie (default csrf), signed with the
+  # secret: a site cannot set a cookie of its own and send it as the token.
+  #
+  # `csrf_token $req` gives the token to the page (`csrf_field $req`, the
+  # hidden input); the cookie goes with the answer when the page asked for
+  # it and the request had none, or one that is no longer valid.
+  #
+  #   secret    the key of the signatures; the same in every process of the
+  #             site (default: random, kept for the life of the process)
+  #   bind      a command called with the request, whose result the token
+  #             is tied to (the session): a token of another session, or of
+  #             before the login, is refused
+  #   exempt    globs of paths without the check (webhooks)
+  #   skip      a command called with the request: true, no check (an API
+  #             with a bearer token, that a browser does not send by itself)
+  proc csrf {args} {
+    set o [Options csrf $args {
+      secret {} bind {} exempt {} skip {} cookie csrf field _csrf header X-CSRF-Token
+      secure 0 samesite Lax
+    }]
+    if {[dict get $o secret] eq ""} {
+      package require Thread
+      tsv::lock tfast_csrf {
+        if {![tsv::exists tfast_csrf secret]} {
+          tsv::set tfast_csrf secret [Hex [CsrfRandom 32]]
+        }
+      }
+      dict set o secret [tsv::get tfast_csrf secret]
+    }
+    dict create enter [Enter CsrfEnter $o] leave [Leave CsrfLeave $o]
+  }
+
+  # A token for the secret and the bind: RANDOM.SIGNATURE, both hex
+  proc csrf_new {secret {bind ""}} {
+    set r [Hex [CsrfRandom 16]]
+    return $r.[CsrfSign $secret $r $bind]
+  }
+
+  # The token of the request (for the forms of the page), or ""
+  proc csrf_token {req} {
+    variable CsrfAsked
+    set t [::tfast::http::req_get $req csrf_token]
+    if {$t ne "" && [::tfast::http::req_get $req csrf_new 0]} {
+      # the answer sets the cookie
+      set CsrfAsked $t
+    }
+    return $t
+  }
+
+  # The hidden input of a form, HTML
+  proc csrf_field {req} {
+    set t [csrf_token $req]
+    set name [::tfast::http::req_get $req csrf_field _csrf]
+    return "<input type=\"hidden\" name=\"$name\" value=\"$t\">"
+  }
+
+  proc CsrfEnter {o req} {
+    variable CsrfAsked
+    set CsrfAsked ""
+    set path [dict get $req path]
+    foreach g [dict get $o exempt] {
+      if {[string match $g $path]} { return $req }
+    }
+    set skip [dict get $o skip]
+    if {$skip ne "" && [{*}$skip $req]} { return $req }
+
+    set bind [expr {[dict get $o bind] eq "" ? "" : [{*}[dict get $o bind] $req]}]
+    set have [::tfast::http::req_cookies $req [dict get $o cookie] ""]
+    set valid [CsrfValid [dict get $o secret] $have $bind]
+
+    if {[dict get $req method] in {POST PUT PATCH DELETE}} {
+      set sent [::tfast::http::req_header $req [dict get $o header]]
+      if {$sent eq "" && [regexp -nocase {^(application/x-www-form-urlencoded|multipart/form-data)} [dict get $req ctype]]} {
+        # parsed once: the handler reads it from ctx
+        if {![dict exists [dict get $req ctx] form]} {
+          lassign [::tfast::http::parse_form $req] fields files
+          set req [::tfast::http::req_set $req form $fields]
+          set req [::tfast::http::req_set $req files $files]
+        }
+        set sent [::tfast::http::req_form $req [dict get $o field] ""]
+      }
+      if {!$valid || $sent eq "" || ![SecureEq $sent $have]} {
+        return [::tfast::http::render -status 403 -text "Forbidden: CSRF token missing or invalid"]
+      }
+    }
+    set req [::tfast::http::req_set $req csrf_field [dict get $o field]]
+    if {$valid} {
+      return [::tfast::http::req_set $req csrf_token $have]
+    }
+    set req [::tfast::http::req_set $req csrf_token [csrf_new [dict get $o secret] $bind]]
+    ::tfast::http::req_set $req csrf_new 1
+  }
+
+  proc CsrfLeave {o req resp} {
+    variable CsrfAsked
+    set t [::tfast::http::req_get $req csrf_token]
+    if {$t eq "" || $CsrfAsked ne $t} { return $resp }
+    set CsrfAsked ""
+    ::tfast::http::resp_cookie $resp [dict get $o cookie] $t -path / -httponly 1 \
+      -samesite [dict get $o samesite] -secure [string is true -strict [dict get $o secure]]
+  }
+  variable CsrfAsked ""
+
+  proc CsrfValid {secret token bind} {
+    lassign [split $token .] r sig
+    if {[string length $r] != 32 || [string length $sig] != 64 || [string length $token] != 97
+        || ![string is xdigit -strict $r] || ![string is xdigit -strict $sig]} { return 0 }
+    SecureEq $sig [CsrfSign $secret $r $bind]
+  }
+
+  proc CsrfSign {secret r bind} {
+    Hex [HmacSha256 $secret "$r|$bind"]
+  }
+
+  proc Hex {bytes} {
+    binary scan $bytes H* h
+    return $h
+  }
+
+  # ---- crypto: OpenSSL's libcrypto through the FFI of tjit; else tcllib
+  # (much slower) and /dev/urandom
+
+  variable Crypto ""
+  proc Crypto {} {
+    variable Crypto
+    if {$Crypto ne ""} { return $Crypto }
+    if {![catch {
+      tjit::ffi::lib tfast_crypto {libcrypto.so.3 libcrypto.so libcrypto.3.dylib libcrypto.dylib libcrypto-3-x64.dll}
+      tjit::ffi::func tfast_crypto EVP_sha256 {} pointer
+      tjit::ffi::func tfast_crypto RAND_bytes {buf:bytes[num]:out num:int} int
+      tjit::ffi::func tfast_crypto HMAC \
+        {md:pointer key:bytes keylen:int data:bytes n:ulong out:bytes[64]:out outlen:uint:out} pointer
+    }]} {
+      set Crypto ssl
+    } elseif {![catch {package require sha256}]} {
+      set Crypto tcllib
+    } else {
+      return -code error "csrf needs OpenSSL's libcrypto or tcllib's sha256"
+    }
+    return $Crypto
+  }
+
+  proc HmacSha256 {key data} {
+    set key [encoding convertto utf-8 $key]
+    set data [encoding convertto utf-8 $data]
+    if {[Crypto] eq "ssl"} {
+      if {[HMAC [EVP_sha256] $key [string length $key] $data [string length $data] out len] eq ""} {
+        return -code error "HMAC failed"
+      }
+      return [string range $out 0 [expr {$len - 1}]]
+    }
+    ::sha2::hmac -bin -key $key $data
+  }
+
+  proc CsrfRandom {n} {
+    if {[Crypto] eq "ssl"} {
+      if {[RAND_bytes buf $n] != 1} { return -code error "RAND_bytes failed" }
+      return $buf
+    }
+    set ch [open /dev/urandom rb]
+    try { read $ch $n } finally { close $ch }
   }
 
   # ---- etag
