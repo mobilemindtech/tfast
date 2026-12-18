@@ -38,14 +38,21 @@ tfast serve -port 3000
 
 ## Install
 
-It needs Tcl 9, the Thread extension, tcllib (`logger`, and `sha1` for
-websockets), [tjit](https://github.com/mobilemindtech/tjit) and
-[tcl-tools](https://github.com/mobilemindtech/tcl-tools). With
-[tclp](https://github.com/mobilemindtech/tclp), the last two come from
-`tclp.yaml`.
+It needs Tcl 9, the Thread extension, tcllib (`logger`, `sha1` for
+websockets, `json` for `json_body`) and
+[tjit](https://github.com/mobilemindtech/tjit). With
+[tclp](https://github.com/mobilemindtech/tclp), tjit comes from `tclp.yaml`.
 
-`package require tfast` works when the folder is below one of `auto_path`;
-`source /path/to/tfast.tcl` always does.
+```
+make check                  # are tjit, Thread and tcllib there?
+sudo make install           # in the Tcl's script directory (/usr/share/tcl9.0/tfast1.0)
+make install PKGDIR=~/tcl/tfast1.0   # elsewhere (a directory on auto_path)
+make uninstall
+```
+
+`TCLSH=tclsh9.1` installs for another Tcl, `DESTDIR` stages for packagers.
+Without installing, `package require tfast` works when the folder is below
+one of `auto_path`; `source /path/to/tfast.tcl` always does.
 
 ## Routes
 
@@ -403,6 +410,9 @@ The log uses `logger`: `logger::setlevel warn` hides the line of each request.
 tclsh9.0 tests/all.tcl             # all
 tclsh9.0 tests/all.tcl server      # one suite: server, tfast, http.router
 ```
+
+CI (`.github/workflows/tests.yml`) builds Tcl 9.0 and 9.1 from source,
+tjit at the commit of `tclp.yaml`, and runs them with tcllib 2.0.
 
 ## License
 

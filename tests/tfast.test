@@ -1,7 +1,6 @@
 #!/usr/bin/env tclsh
 
 package require tcltest
-package require tools
 
 source [file join [file dirname [file normalize [info script]]] .. tfast.tcl]
 logger::setlevel critical
