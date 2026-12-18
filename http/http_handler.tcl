@@ -252,7 +252,7 @@ namespace eval ::tfast::http {
 
     if {[dict get $route ws]} {
       set info [dict create path $path params [dict get $req params] query [dict get $req query] \
-                  headers [dict get $req headers] remote [dict get $req remote]]
+                  headers [dict get $req headers] remote [dict get $req remote] ctx [dict get $req ctx]]
       return [Response new status 101 kind websocket \
                 body [list ::tfast::http::websocket_event [dict get $route cmd] $info]]
     }
@@ -357,7 +357,7 @@ namespace eval ::tfast::http {
   }
 
   # Deliver an event of a websocket to the handler of its route
-  # @param info dict {path params query headers remote}, the data of open
+  # @param info dict {path params query headers remote ctx}, the data of open
   proc websocket_event {cmd info event sock data} {
     if {$event eq "open"} {
       set data $info

@@ -254,8 +254,10 @@ namespace eval ::tfast {
         cmd_route $cmd {*}$args
       }
       websocket {
-        lassign $args path handler
-        add_websocket $path $handler
+        if {[llength $args] < 2} {
+          return -code error "usage: tfast websocket path ?enter ...? handler"
+        }
+        add_websocket [lindex $args 0] [lindex $args end] {*}[lrange $args 1 end-1]
       }
       enter - leave {
         lassign $args path handler
@@ -565,9 +567,11 @@ namespace eval ::tfast {
 
   # Register a websocket
   # @param handler {event sock data {}}. event is open (data is a dict with
-  #   path, params, query, headers and remote), text, binary or close
-  proc add_websocket {path handler} {
-    register_route get $path [get_handler $handler 3 "websocket handler"] {} {} 1 $handler
+  #   path, params, query, headers, remote and ctx), text, binary or close
+  # @param args enter middlewares {req} of this route, run before the upgrade
+  proc add_websocket {path handler args} {
+    set enter [lmap mw $args { get_handler $mw 1 "enter middleware" }]
+    register_route get $path [get_handler $handler 3 "websocket handler"] $enter {} 1 $handler
   }
 
   # Send a message to a websocket

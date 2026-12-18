@@ -314,15 +314,16 @@ tfast websocket /chat/:room {event sock data {
 }}
 ```
 
-On `open` the data is a dict with `path`, `params`, `query`, `headers` and
-`remote`. Then each `text` or `binary` event has a whole message.
+On `open` the data is a dict with `path`, `params`, `query`, `headers`,
+`remote` and `ctx` (what the middlewares left, as `req get`). Then each `text` or `binary` event has a whole message.
 
 - `ws_send sock data ?text|binary?` returns false if the connection is
   closed. It can be called at any time, from any handler of the same thread.
 - `ws_close sock ?code? ?reason?`
 
 The middlewares that run before a route also run before the upgrade: use
-them for authentication. Browsers do not apply the same-origin policy to
+them for authentication. Middlewares of this route alone go between the path
+and the handler: `tfast websocket /chat ::auth {event sock data {...}}`. Browsers do not apply the same-origin policy to
 websockets: with cookies, use `origin_check` there.
 
 ## Public files

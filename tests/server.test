@@ -56,10 +56,20 @@ putFile $tmp/app.tcl [string map [list @ROOT@ [list $root] @WWW@ [list $tmp/www]
         if {$event eq "text" && $data eq "bye"} { ws_close $sock 1000 done }
     }}
     tfast ns /private -enter {req {
-        if {[req query $req key] eq "1"} { return $req }
+        if {[req query $req key] eq "1"} { return [req set $req who ana] }
         render -status 401 -text denied
     }}
-    tfast websocket /private/ws {event sock data {}}
+    tfast websocket /private/ws {event sock data {
+        if {$event eq "open"} { ws_send $sock [dict get $data ctx who] }
+    }}
+
+    tfast websocket /guarded {req {
+        if {[req query $req key] eq "2"} { return [req set $req who bob] }
+        render -status 403 -text no
+    }} {event sock data {
+        if {$event eq "open"} { ws_send $sock [dict get $data ctx who] }
+    }}
+    tfast get /guarded/x {req { render -text open }}
 
     tfast get /bad {req { render -headers [list x-bad "a\r\nx-injected: 1"] -text ok }}
     tfast get /badstatus {req { render -status abc -text x }}
@@ -558,6 +568,16 @@ test server-9.8 {websocket: route parameters and query on open, ws_close} -const
 test server-9.9 {websocket: enter middlewares run before the upgrade} -constraints sha1 -body {
     list [codes [exchange [wsHandshake /private/ws]]] [codes [exchange [wsHandshake /private/ws?key=1]]]
 } -result {401 101}
+
+test server-9.9.2 {websocket: middlewares of the route alone} -constraints sha1 -body {
+    list [codes [exchange [wsHandshake /guarded]]] \
+        [string equal [bodyOf [exchange [wsHandshake /guarded?key=2]]] "\x81\x03bob"] \
+        [bodyOf [get /guarded/x]]
+} -result {403 1 open}
+
+test server-9.9.1 {websocket: open gets the ctx the middlewares left} -constraints sha1 -body {
+    string equal [bodyOf [exchange [wsHandshake /private/ws?key=1]]] "\x81\x03ana"
+} -result 1
 
 test server-9.10 {several workers answer, and tfast stop from one of them stops all} -body {
     set p [freePort]
