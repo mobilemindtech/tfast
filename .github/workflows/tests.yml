@@ -39,6 +39,8 @@ jobs:
         run: |
           curl -sSfL "https://prdownloads.sourceforge.net/tcl/tcl${{ matrix.tcl }}-src.tar.gz" | tar xz -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/tcl${{ matrix.tcl }}/unix"
+          # the bundled packages run the tclsh just built: its libtcl is here
+          export LD_LIBRARY_PATH="$PWD"
           ./configure --prefix="$TCL_PREFIX" > /dev/null
           make -j"$(nproc)" > /dev/null
           make install > /dev/null
