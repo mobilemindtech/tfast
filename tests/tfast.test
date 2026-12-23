@@ -200,4 +200,24 @@ test test-multipart-errors {} -body {
   }
 } -result {1 1 1}
 
+test on-error {the hooks get the error with its stack, not the client's faults; a hook that fails changes nothing} -setup {
+  setup
+  set ::seen {}
+  proc ::hook {req err opts} {
+    lappend ::seen [dict get $req path] $err [string match "*error kaput*" [dict get $opts -errorinfo]]
+    error "the hook too"
+  }
+  ::tfast::http::on_error ::hook
+  # twice is one hook
+  ::tfast::http::on_error ::hook
+} -body {
+  tfast get /boom {req { error kaput }}
+  tfast get /limit {req { ::tfast::http::status_error 413 }}
+  set st {}
+  foreach p {/boom /limit} { lappend st [lindex [handle_request [dict create method GET path $p]] 0] }
+  ::tfast::http::on_error ::hook -remove
+  handle_request {method GET path /boom}
+  list $st $::seen
+} -result {{500 413} {/boom kaput 1}}
+
 cleanupTests

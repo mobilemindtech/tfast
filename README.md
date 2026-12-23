@@ -297,6 +297,10 @@ Error`: the details go to the log. An error raised with
 `::tfast::http::status_error CODE` (a limit, bad JSON) is answered with
 that status instead, without the recovers.
 
+To know of every error (metrics, a report), with its stack, without changing
+the answer: `::tfast::http::on_error CMD`, called as `CMD req message
+options`, the options of `catch`. `on_error CMD -remove` takes it out.
+
 ## Namespaces
 
 Middlewares and interceptors for a path and all below it. `/api` holds `/api`

@@ -18,6 +18,7 @@ namespace eval ::tfast::http {
     register_public_extension \
     register_filter_proc \
     register_filter_instance \
+    on_error \
     print_debug
 
   variable log [logger::init tfast::http::http_server]
@@ -27,6 +28,26 @@ namespace eval ::tfast::http {
   variable FiltersProcs {}
   variable PublicPaths {}
   variable PublicExtsEnableds {}
+
+  # Commands called when a request fails (metrics, error reports), before
+  # the recovers: cmd request message options (those of catch)
+  variable ErrorHooks {}
+
+  # on_error CMD: add a hook; on_error CMD -remove: take it out
+  proc on_error {cmd args} {
+    variable ErrorHooks
+    set ErrorHooks [lsearch -all -inline -not -exact $ErrorHooks $cmd]
+    if {"-remove" ni $args} { lappend ErrorHooks $cmd }
+    return
+  }
+
+  proc run_error_hooks {req err opts} {
+    variable ErrorHooks
+    variable log
+    foreach h $ErrorHooks {
+      if {[catch {{*}$h $req $err $opts} e]} { ${log}::warn "error hook $h: $e" }
+    }
+  }
 
   proc register_public_path {path} {
     variable PublicPaths
@@ -137,6 +158,7 @@ namespace eval ::tfast::http {
         set response [Response from [status_response [lindex $code 2]]]
       } else {
         ${log}::error "$err: [dict get $opts -errorinfo]"
+        run_error_hooks $req $err $opts
         set response [Response from [recover $req $err]]
       }
     }
